@@ -3,6 +3,7 @@
 mod config;
 mod refresh;
 mod slurm;
+mod theme;
 mod ui;
 
 use config::Config;
