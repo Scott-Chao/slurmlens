@@ -101,7 +101,6 @@ fn columns<const N: usize>(line: &str) -> Option<[&str; N]> {
 /// schedules.
 #[derive(Default)]
 pub struct Resources {
-    pub visible: bool,
     pub lookup: Refresh,
     pub catalog: Option<Catalog>,
     pub nodes: gpu::Overview,
@@ -112,13 +111,10 @@ pub struct Resources {
 }
 
 impl Resources {
-    pub fn toggle(&mut self) {
-        self.visible = !self.visible;
-        if self.visible {
-            self.refresh();
-        } else {
-            self.nodes.refresh.cancel();
-        }
+    /// Stop periodic GPU queries while hidden. The one-time account lookup
+    /// can finish in the background and stays cached for this session.
+    pub fn leave(&mut self) {
+        self.nodes.refresh.cancel();
     }
 
     /// Request current node data and fetch associations only while the catalog is missing.
@@ -233,16 +229,16 @@ impl Resources {
 #[test]
 fn associations_are_cached_across_refresh_and_tab_changes() {
     let mut res = Resources::default();
-    res.toggle();
+    res.refresh();
     assert!(res.lookup.wait().is_some());
     res.lookup.cancel();
     res.catalog = Catalog::parse(
         "lab|user\na||normal|normal,debug\nb|gpu|short|normal,short\n--limits--\nnormal|cpu=8,gres/gpu=4|2|5\n",
     );
     res.refresh();
-    res.toggle();
+    res.leave();
     assert!(res.nodes.refresh.wait().is_none());
-    res.toggle();
+    res.refresh();
     assert!(res.lookup.wait().is_none() && res.nodes.refresh.wait().is_some());
     let catalog = res.catalog.unwrap();
     assert_eq!(catalog.accounts.len(), 2);

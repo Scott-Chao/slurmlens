@@ -60,7 +60,6 @@ pub struct Event {
 /// baseline stays fixed until an explicit reset.
 #[derive(Default)]
 pub struct Activity {
-    pub visible: bool,
     pub scope: Scope,
     pub queue_at: i64,
     pub history_at: i64,

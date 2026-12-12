@@ -451,10 +451,10 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, res: &mut Resources, qu
 #[test]
 fn resource_tabs_render_usage_capacity_and_limits() {
     use ratatui::{Terminal, backend::TestBackend};
-    let mut app = crate::App::default();
+    let mut app = super::App::default();
     app.queue.updated = "12:34:56".into();
+    app.show_tab(super::Tab::Resources);
     let res = &mut app.resources;
-    res.toggle();
     res.usage = crate::slurm::queue(
         "1|RUNNING|1|n|research|normal|cpu=16,mem=128G,gres/gpu=2|job",
         "",
@@ -474,7 +474,7 @@ NodeName=n2 State=IDLE Partitions=B CfgTRES=gres/gpu=8 CPUTot=128 CPUAlloc=0 Rea
     for (width, height) in [(100, 24), (80, 24), (48, 24), (80, 17)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|f| crate::ui::draw(f, "host", &mut app))
+            .draw(|f| super::ui::draw(f, "host", &mut app))
             .unwrap();
         let rows: Vec<String> = terminal
             .backend()
@@ -528,8 +528,8 @@ fn quota_bars_distinguish_empty_partial_full_and_missing() {
 #[test]
 fn short_viewports_can_scroll_to_unavailable_accounting() {
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
-    let mut app = crate::App::default();
-    app.resources.toggle();
+    let mut app = super::App::default();
+    app.show_tab(super::Tab::Resources);
     app.resources.nodes.refresh.updated = "12:00:00".into();
     app.resources.lookup.error = "Accounting unavailable".into();
     app.resources.nodes.summary = crate::gpu::summarize(
@@ -537,12 +537,12 @@ fn short_viewports_can_scroll_to_unavailable_accounting() {
     );
     let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
     terminal
-        .draw(|f| crate::ui::draw(f, "host", &mut app))
+        .draw(|f| super::ui::draw(f, "host", &mut app))
         .unwrap();
     assert!(app.resources.bottom > 0);
     app.resources.key(KeyCode::End);
     terminal
-        .draw(|f| crate::ui::draw(f, "host", &mut app))
+        .draw(|f| super::ui::draw(f, "host", &mut app))
         .unwrap();
     let text: String = terminal
         .backend()

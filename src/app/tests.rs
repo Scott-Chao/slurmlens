@@ -1,0 +1,196 @@
+//! Exercise selection, input routing and refresh scheduling with local job snapshots.
+
+use super::*;
+#[test]
+fn keep_selection_on_refresh() {
+    let mut app = App::default();
+    app.replace(slurm::jobs("1|RUNNING|0|n|same\n2|RUNNING|0|n|same", ""));
+    app.move_by(1);
+    app.stderr = true;
+    app.log = Refresh::default();
+    app.preview = "last snapshot".into();
+    app.replace(slurm::jobs("2|RUNNING|0|n|same\n1|RUNNING|0|n|same", ""));
+    assert_eq!(app.selected().unwrap().id, "2");
+    assert!(app.stderr);
+    assert_eq!(app.preview, "last snapshot");
+    assert!(app.log.wait().is_none());
+    app.replace(vec![]);
+    assert!(app.selected().is_none());
+}
+
+#[test]
+fn new_selection_clears_the_previous_log() {
+    let mut app = App::default();
+    app.replace(slurm::jobs(
+        "1|RUNNING|0|n|same\n2|PENDING|0|Priority|same",
+        "",
+    ));
+    assert!(app.log.wait().is_some());
+    app.preview = "old output".into();
+    app.stderr = true;
+    app.move_by(1);
+    assert!(!app.stderr);
+    assert!(app.log.wait().is_none());
+    assert_eq!(app.preview, "Waiting · Priority");
+    app.refresh();
+    assert!(app.log.wait().is_none());
+    app.replace(slurm::jobs("2|RUNNING|0|n|same", ""));
+    assert!(app.log.wait().is_some());
+}
+
+#[test]
+fn scroll_freezes_the_snapshot_until_end() {
+    let mut reader = Reader {
+        page: 5,
+        bottom: 9,
+        paused: None,
+    };
+    reader.scroll(KeyCode::PageUp, "original");
+    reader.scroll(KeyCode::Up, "new");
+    assert_eq!(reader.paused, Some((3, "original".into())));
+    reader.scroll(KeyCode::Char('g'), "new");
+    assert_eq!(reader.paused.as_ref().unwrap().0, 0);
+    reader.scroll(KeyCode::Char('G'), "new");
+    assert!(reader.paused.is_none());
+}
+
+#[test]
+fn live_then_accounting_then_failed_history() {
+    let mut app = App {
+        live: slurm::jobs("4|RUNNING|1|n|test", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.live.clear();
+    app.merge();
+    assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
+    app.recent = slurm::history(
+        "4|FAILED|1|n|2026-12-12T01:00:00|1:0|p|submit|start|limit||/dir|test",
+        "",
+    );
+    app.merge();
+    assert!(app.stderr);
+    assert_eq!(app.selected().unwrap().exit, "1:0");
+    app.live = slurm::jobs("4|RUNNING|1|n|test", "");
+    app.merge();
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.selected().unwrap().state, "RUNNING");
+}
+
+#[test]
+fn filtering_is_local_and_cancel_restores_selection() {
+    let mut app = App {
+        live: slurm::jobs("1|RUNNING|1|n1|alpha\n2_1|PENDING|0|Priority|beta", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.move_by(1);
+    app.start_search();
+    for c in "RUN".chars() {
+        app.edit_filter(KeyCode::Char(c));
+    }
+    assert_eq!(app.jobs.len(), 1);
+    app.edit_filter(KeyCode::Char('q'));
+    assert!(app.jobs.is_empty());
+    app.edit_filter(KeyCode::Esc);
+    assert_eq!(app.selected().unwrap().id, "2_1");
+    assert!(app.queue.wait().is_none());
+    for text in ["2_1", "BeTa", "priority"] {
+        app.filter = text.into();
+        app.merge();
+        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(app.selected().unwrap().id, "2_1");
+    }
+}
+
+#[test]
+fn open_log_survives_a_state_filter_change() {
+    let mut app = App {
+        live: slurm::jobs("1|RUNNING|0|n|same\n2|RUNNING|0|n|same", ""),
+        filter: "running".into(),
+        ..App::default()
+    };
+    app.merge();
+    app.reader = Some(Reader::default());
+    app.preview = "first".into();
+    app.live.remove(0);
+    app.merge();
+    assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
+    app.recent = slurm::history(
+        "1|FAILED|1|n|2026-12-12T01:00:00|1:0|p|submit|start|limit||/dir|same",
+        "",
+    );
+    app.merge();
+    assert_eq!(app.selected().unwrap().id, "1");
+    assert_eq!(app.preview, "first");
+    app.reader = None;
+    app.merge();
+    assert_eq!(app.selected().unwrap().id, "2");
+}
+
+#[test]
+fn tab_navigation_controls_resource_polling() {
+    let mut app = App::new(&Config::default());
+    assert_eq!(app.tab, Tab::Activity);
+    for (key, expected) in [
+        (KeyCode::BackTab, Tab::Resources),
+        (KeyCode::Tab, Tab::Activity),
+        (KeyCode::Tab, Tab::Jobs),
+        (KeyCode::Char('g'), Tab::Resources),
+        (KeyCode::Esc, Tab::Jobs),
+        (KeyCode::BackTab, Tab::Activity),
+    ] {
+        assert!(app.handle_key(key.into()).is_continue());
+        assert_eq!(app.tab, expected);
+        assert_eq!(
+            app.resources.nodes.refresh.pending(),
+            expected == Tab::Resources
+        );
+    }
+    let app = App::new(&Config {
+        show_gpu: true,
+        ..Config::default()
+    });
+    assert_eq!(app.tab, Tab::Resources);
+    assert!(app.resources.nodes.refresh.pending());
+}
+
+#[test]
+fn hidden_previews_do_not_wake_the_event_loop() {
+    let mut app = App::default();
+    app.log.request(Duration::ZERO);
+    assert_eq!(app.next_wait(), None);
+    app.show_tab(Tab::Jobs);
+    assert_eq!(app.next_wait(), Some(Duration::ZERO));
+    app.log.cancel();
+    app.open_details();
+    assert!(app.next_wait().is_some());
+    app.show_tab(Tab::Activity);
+    assert_eq!(app.next_wait(), None);
+}
+
+#[test]
+fn quit_key_respects_search_details_and_reader() {
+    let mut app = App {
+        tab: Tab::Jobs,
+        ..App::default()
+    };
+    app.live = slurm::jobs("1|RUNNING|0|n|same", "");
+    app.merge();
+    let quit = KeyCode::Char('q');
+    for key in [
+        KeyCode::Char('/'),
+        quit,
+        KeyCode::Esc,
+        KeyCode::Enter,
+        KeyCode::Char('d'),
+    ] {
+        assert!(app.handle_key(key.into()).is_continue());
+    }
+    assert!(app.details.is_some());
+    assert!(app.handle_key(quit.into()).is_continue());
+    assert!(app.details.is_none() && app.reader.is_some());
+    assert!(app.handle_key(quit.into()).is_continue());
+    assert!(app.reader.is_none());
+    assert!(app.handle_key(quit.into()).is_break());
+}

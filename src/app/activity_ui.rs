@@ -1,7 +1,7 @@
 //! Render the comparison window, highlights and event evidence from a single Activity snapshot.
 
+use super::App;
 use crate::{
-    App,
     activity::{KINDS, Kind, WINDOWS},
     slurm,
     theme::*,
@@ -390,7 +390,6 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
 fn activity_filters_and_opens_the_exact_failed_task() {
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
     let mut app = App::default();
-    app.activity.visible = true;
     app.activity.queue_at = 1797090000;
     app.activity
         .history_header("user|lab\n1797090000|+0800\n")
@@ -429,9 +428,9 @@ fn activity_filters_and_opens_the_exact_failed_task() {
     app.activity_key(KeyCode::Left);
     assert_eq!(app.activity.filter, Some(Kind::Failed));
     app.activity_key(KeyCode::Enter);
-    assert!(!app.activity.visible && app.stderr);
+    assert!(app.tab == super::Tab::Jobs && app.stderr);
     assert_eq!(app.selected().unwrap().id, "2_1");
-    app.change_tab(-1);
+    app.show_tab(super::Tab::Activity);
     assert_eq!(app.filter, "other");
     assert_eq!(app.selected().unwrap().id, "2_2");
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
@@ -441,7 +440,6 @@ fn activity_filters_and_opens_the_exact_failed_task() {
 fn drill_into_repeated_failures_and_keep_selection_across_refresh() {
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
     let mut app = App::default();
-    app.activity.visible = true;
     app.activity.queue_at = 1797090000;
     app.activity
         .history_header("user|lab\n1797090000|+0800\n")
@@ -499,9 +497,9 @@ fn drill_into_repeated_failures_and_keep_selection_across_refresh() {
     assert_eq!(app.activity.visible_events().count(), 3);
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
     app.activity_key(KeyCode::Enter);
-    assert!(app.stderr && !app.activity.visible);
+    assert!(app.stderr && app.tab == super::Tab::Jobs);
     assert_eq!(app.selected().unwrap().id, "2_1");
-    app.change_tab(-1);
+    app.show_tab(super::Tab::Activity);
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
     app.activity_key(KeyCode::Esc);
     assert!(app.activity.highlights.focused);

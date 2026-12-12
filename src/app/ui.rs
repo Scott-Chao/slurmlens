@@ -1,6 +1,7 @@
 //! Shared dashboard layout and Jobs panels. Activity and Resources draw their own content.
 
-use crate::{App, Job, theme::*};
+use super::{App, Tab};
+use crate::{slurm::Job, theme::*};
 use ratatui::{
     Frame,
     layout::{Constraint::*, Layout, Rect},
@@ -26,25 +27,30 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         }
     };
     let failures = app.activity.new_failures;
-    let mut tabs_line = Line::from(vec![" ".into(), tab(" Activity ", app.activity.visible)]);
+    let mut tabs_line = Line::from(vec![
+        " ".into(),
+        tab(" Activity ", app.tab == Tab::Activity),
+    ]);
     if failures > 0 {
         tabs_line.push_span(format!("({failures}) ").fg(RED).bold());
     }
     tabs_line.push_span(" ");
-    tabs_line.push_span(tab(
-        " Jobs ",
-        !app.resources.visible && !app.activity.visible,
-    ));
+    tabs_line.push_span(tab(" Jobs ", app.tab == Tab::Jobs));
     tabs_line.push_span("  ");
-    tabs_line.push_span(tab(" Resources ", app.resources.visible));
+    tabs_line.push_span(tab(" Resources ", app.tab == Tab::Resources));
     frame.render_widget(tabs_line, tabs);
-    if app.activity.visible {
-        crate::activity_ui::draw(frame, content, footer, app);
-        return;
-    }
-    if app.resources.visible {
-        crate::resource_ui::draw(frame, content, footer, &mut app.resources, &app.queue);
-        return;
+    match app.tab {
+        Tab::Activity => return super::activity_ui::draw(frame, content, footer, app),
+        Tab::Resources => {
+            return super::resource_ui::draw(
+                frame,
+                content,
+                footer,
+                &mut app.resources,
+                &app.queue,
+            );
+        }
+        Tab::Jobs => {}
     }
     let list = if app.reader.is_some() {
         0
@@ -80,7 +86,7 @@ fn panel(frame: &Frame, focused: bool) -> Block<'static> {
 /// Show queue health and counts for the current context, or cluster identity on Resources.
 fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     let mut line = Line::from(vec![" SlurmLens  ".fg(TEXT).bold(), host.fg(MUTED)]);
-    if app.resources.visible {
+    if app.tab == Tab::Resources {
         if let Some(catalog) = &app.resources.catalog {
             line.push_span(format!("  {} @ {}", catalog.user, catalog.cluster).fg(TEXT));
         }
@@ -96,9 +102,9 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         )
     } else if app.queue.updated.is_empty() {
         "Refreshing…".into()
-    } else if !app.activity.visible && app.jobs.is_empty() && app.history.updated.is_empty() {
+    } else if app.tab == Tab::Jobs && app.jobs.is_empty() && app.history.updated.is_empty() {
         "Loading history…".into()
-    } else if !app.activity.visible && app.jobs.is_empty() {
+    } else if app.tab == Tab::Jobs && app.jobs.is_empty() {
         "No matching jobs".into()
     } else {
         String::new()
@@ -106,7 +112,7 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     if !status.is_empty() {
         line.push_span(format!("  {status}").fg(AMBER));
     } else {
-        let jobs = if app.activity.visible {
+        let jobs = if app.tab == Tab::Activity {
             &app.live
         } else {
             &app.jobs
@@ -623,7 +629,10 @@ fn log_styling_preserves_text() {
 #[test]
 fn dashboard_preserves_selection_and_status_colors() {
     use ratatui::{Terminal, backend::TestBackend};
-    let mut app = App::default();
+    let mut app = App {
+        tab: Tab::Jobs,
+        ..App::default()
+    };
     app.replace(crate::slurm::jobs("12|RUNNING|18:00|node|probe", ""));
     app.queue.updated = "12:00:00".into();
     app.history.updated = "12:00:00".into();
@@ -645,6 +654,7 @@ fn dashboard_preserves_selection_and_status_colors() {
 fn details_scroll_independently_and_return_to_paused_log() {
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
     let mut app = App {
+        tab: Tab::Jobs,
         live: crate::slurm::jobs("1|RUNNING|0|n|same\n2_1|RUNNING|0|n|same", ""),
         filter: "same".into(),
         ..App::default()
@@ -654,7 +664,7 @@ fn details_scroll_independently_and_return_to_paused_log() {
     *app.table.offset_mut() = 1;
     app.paths
         .insert(("2_1".into(), false), "/cached/out".into());
-    app.reader = Some(crate::Reader {
+    app.reader = Some(super::Reader {
         paused: Some((5, "snapshot".into())),
         ..Default::default()
     });
@@ -684,6 +694,7 @@ fn details_scroll_independently_and_return_to_paused_log() {
 fn details_replace_only_logs_and_follow_selection() {
     use ratatui::{Terminal, backend::TestBackend};
     let mut app = App {
+        tab: Tab::Jobs,
         live: crate::slurm::jobs("1|PENDING|0|Priority|same\n2|RUNNING|0|node|same", ""),
         ..App::default()
     };
@@ -716,6 +727,7 @@ fn details_replace_only_logs_and_follow_selection() {
 fn detail_columns_adapt_to_terminal_width() {
     use ratatui::{Terminal, backend::TestBackend};
     let mut app = App {
+        tab: Tab::Jobs,
         live: crate::slurm::jobs("8134|RUNNING|18:32|gpu-01|probe-gen", ""),
         ..App::default()
     };

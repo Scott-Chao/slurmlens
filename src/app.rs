@@ -1,0 +1,380 @@
+//! Shared application state. Input changes the selection and schedules work.
+//! Polling updates snapshots, then the UI renders them without starting SSH queries.
+mod activity_ui;
+mod input;
+mod polling;
+mod resource_ui;
+#[cfg(test)]
+mod tests;
+pub(super) mod ui;
+
+use crate::{
+    activity,
+    config::Config,
+    refresh::Refresh,
+    resources,
+    slurm::{self, Job},
+};
+use ratatui::{crossterm::event::KeyCode, widgets::TableState};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+/// The single active dashboard page. Both rendering and polling use this value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Activity,
+    Jobs,
+    Resources,
+}
+
+// Debounce arrow-key navigation so skipped rows do not each start an SSH query.
+const PREVIEW_DELAY: Duration = Duration::from_millis(250);
+
+/// Expanded log viewport. Scrolling away from the end freezes the displayed snapshot while
+/// newer output continues to arrive.
+#[derive(Default)]
+struct Reader {
+    page: usize,
+    bottom: usize,
+    // Keep the actual snapshot while reading, even if the remote tail rotates.
+    paused: Option<(usize, String)>,
+}
+
+impl Reader {
+    /// Move by lines or pages. Reaching the bottom resumes following the newest snapshot.
+    fn scroll(&mut self, key: KeyCode, latest: &str) {
+        let offset = self
+            .paused
+            .as_ref()
+            .map_or(self.bottom, |(top, _)| (*top).min(self.bottom));
+        let top = match key {
+            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => offset + 1,
+            KeyCode::PageUp => offset.saturating_sub(self.page),
+            KeyCode::PageDown => offset + self.page,
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => self.bottom,
+            _ => return,
+        };
+        if top >= self.bottom {
+            self.paused = None;
+        } else {
+            self.paused
+                .get_or_insert_with(|| (top, latest.to_owned()))
+                .0 = top;
+        }
+    }
+}
+
+/// Controller data and independent scroll bounds for the panel that temporarily replaces the
+/// log.
+#[derive(Default)]
+struct DetailView {
+    refresh: Refresh,
+    data: slurm::Details,
+    scroll: u16,
+    bottom: u16,
+    page: u16,
+}
+
+/// Saved Jobs context for cancelling a search or returning from an Activity event.
+struct JobsPosition {
+    filter: String,
+    selected: Option<String>,
+    offset: usize,
+    stderr: bool,
+}
+
+/// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
+#[derive(Default)]
+pub(super) struct App {
+    tab: Tab,
+    // Queue and accounting snapshots are independent. Only jobs is filtered for display.
+    live: Vec<Job>,
+    recent: Vec<Job>,
+    jobs: Vec<Job>,
+    history: Refresh,
+    resources: resources::Resources,
+    activity: activity::Activity,
+    inspection: Option<JobsPosition>,
+    /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
+    paths: HashMap<(String, bool), String>,
+    table: TableState,
+    queue: Refresh,
+    stderr: bool,
+    preview: String,
+    log: Refresh,
+    reader: Option<Reader>,
+    details: Option<DetailView>,
+    filter: String,
+    search: Option<JobsPosition>,
+}
+
+impl App {
+    /// Apply the configured visit scope and startup tab, then schedule the initial queue query.
+    pub(super) fn new(config: &Config) -> Self {
+        let mut app = Self::default();
+        app.activity.scope.host.clone_from(&config.host);
+        app.activity.scope.job_prefix.clone_from(&config.job_prefix);
+        if config.show_gpu {
+            app.show_tab(Tab::Resources);
+        }
+        app.refresh();
+        app
+    }
+
+    /// Apply navigation side effects in one place, including restoring the Jobs selection and
+    /// starting or stopping node queries.
+    fn show_tab(&mut self, next: Tab) {
+        if self.tab == next {
+            return;
+        }
+        // An Activity drill-down temporarily borrows Jobs, including its filter and scroll position.
+        if next == Tab::Activity
+            && let Some(position) = self.inspection.take()
+        {
+            self.details = None;
+            self.reader = None;
+            self.restore_position(position);
+        }
+        if self.tab == Tab::Resources {
+            self.resources.leave();
+        }
+        if next == Tab::Resources {
+            self.resources.refresh();
+        }
+        self.tab = next;
+    }
+
+    /// Resolve the current table row against the filtered job list.
+    fn selected(&self) -> Option<&Job> {
+        self.jobs.get(self.table.selected()?)
+    }
+
+    /// Prefer live jobs by full JobID. A job can leave squeue before sacct sees
+    /// it, so retain the selected row until accounting supplies its final state.
+    fn merge(&mut self) {
+        let mut jobs = self.live.clone();
+        let mut seen: HashSet<_> = self.live.iter().map(|job| job.id.as_str()).collect();
+        jobs.extend(
+            self.recent
+                .iter()
+                .filter(|job| seen.insert(&job.id))
+                .cloned(),
+        );
+        if let Some(old) = self.selected()
+            && !seen.contains(old.id.as_str())
+        {
+            if old.end.is_empty() {
+                let mut waiting = old.clone();
+                waiting.state = "ACCOUNTING".into();
+                jobs.insert(self.live.len(), waiting);
+            } else if self.reader.is_some() {
+                jobs.push(old.clone());
+            }
+        }
+        let query = self.filter.trim().to_lowercase();
+        if !query.is_empty() {
+            // A state change must not replace the open view with another match.
+            let pinned = self.reader.as_ref().and(self.selected());
+            jobs.retain(|job| {
+                pinned.is_some_and(|old| old.id == job.id)
+                    || [&job.id, &job.name, &job.state, &job.node]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&query))
+            });
+        }
+        self.replace(jobs);
+    }
+
+    /// Reconcile selection by job ID across refreshes. Preserve a valid log snapshot and
+    /// refresh details if the selected job changes state.
+    fn replace(&mut self, jobs: Vec<Job>) {
+        let old = self.selected();
+        let index = old.and_then(|old| jobs.iter().position(|job| job.id == old.id));
+        let keep_log = old
+            .zip(index)
+            .is_some_and(|(old, i)| old.state != "PENDING" && jobs[i].state != "PENDING");
+        let finished = old
+            .zip(index)
+            .is_some_and(|(old, i)| old.end.is_empty() && !jobs[i].end.is_empty());
+        if self.details.is_some()
+            && old
+                .zip(index)
+                .is_none_or(|(old, i)| old.state != jobs[i].state)
+        {
+            self.open_details();
+        }
+        let next = index.unwrap_or(0);
+        let failed = jobs.get(next).is_some_and(Job::failed);
+        // A newly failed job defaults to stderr unless the user is reading a frozen log.
+        let switch = finished && failed && !self.stderr && self.reader.is_none();
+        self.table.select((!jobs.is_empty()).then_some(next));
+        self.jobs = jobs;
+        if !keep_log || switch {
+            self.stderr = failed;
+            self.schedule_preview();
+        } else if finished {
+            self.log.request(Duration::ZERO);
+        }
+    }
+
+    /// Cancel stale work and debounce the next read. Pending jobs show their scheduling reason
+    /// without querying log paths.
+    fn schedule_preview(&mut self) {
+        // Changing jobs or streams cancels the previous query and its timer.
+        self.log = Refresh::default();
+        if self.selected().is_none() {
+            self.reader = None;
+            self.details = None;
+        } else if let Some(reader) = &mut self.reader {
+            reader.paused = None;
+        }
+        self.preview = match self.selected() {
+            None => String::new(),
+            Some(job) if job.state == "PENDING" => format!("Waiting · {}", job.node),
+            Some(_) => {
+                self.log.request(PREVIEW_DELAY);
+                "Loading…".into()
+            }
+        };
+    }
+
+    /// Change rows within the visible list and schedule data for the newly selected job.
+    fn move_by(&mut self, delta: isize) {
+        if let Some(index) = self.table.selected() {
+            let next = index.saturating_add_signed(delta).min(self.jobs.len() - 1);
+            if next != index {
+                self.table.select(Some(next));
+                if self.details.is_some() {
+                    self.open_details();
+                }
+                self.stderr = self.jobs[next].failed();
+                self.schedule_preview();
+            }
+        }
+    }
+
+    /// Capture the job ID rather than a row index because refreshes can reorder jobs.
+    fn position(&self) -> JobsPosition {
+        JobsPosition {
+            filter: self.filter.clone(),
+            selected: self.selected().map(|job| job.id.clone()),
+            offset: self.table.offset(),
+            stderr: self.stderr,
+        }
+    }
+
+    fn start_search(&mut self) {
+        self.search = Some(self.position());
+    }
+
+    /// Temporarily clear the Jobs filter to reveal the selected event's job. Missing accounting
+    /// rows can still be inspected by ID.
+    fn inspect_event(&mut self, details: bool) {
+        let Some(event) = self.activity.selected() else {
+            return;
+        };
+        let id = event.id.clone();
+        let waiting = event.state == "ACCOUNTING";
+        if !waiting && !self.live.iter().chain(&self.recent).any(|j| j.id == id) {
+            return;
+        }
+        if self.inspection.is_none() {
+            self.inspection = Some(self.position());
+        }
+        self.reader = None;
+        self.details = None;
+        self.filter.clear();
+        self.merge();
+        if waiting && !self.jobs.iter().any(|job| job.id == id) {
+            self.jobs.push(Job {
+                id: id.clone(),
+                state: "ACCOUNTING".into(),
+                ..Default::default()
+            });
+        }
+        if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
+            self.table.select(Some(index));
+            self.stderr = self.jobs[index].failed();
+            self.schedule_preview();
+            if details {
+                self.open_details();
+            }
+            self.show_tab(Tab::Jobs);
+        }
+    }
+
+    /// Reapply the saved filter to current snapshots and restore the job and stream if still
+    /// present.
+    fn restore_position(&mut self, position: JobsPosition) {
+        self.filter = position.filter;
+        self.merge();
+        if let Some(id) = position.selected
+            && let Some(index) = self.jobs.iter().position(|job| job.id == id)
+        {
+            *self.table.offset_mut() = position.offset;
+            if self.table.selected() != Some(index) || self.stderr != position.stderr {
+                if self.details.is_some() {
+                    self.open_details();
+                }
+                self.table.select(Some(index));
+                self.stderr = position.stderr;
+                self.schedule_preview();
+            }
+        }
+    }
+
+    /// Apply search edits locally. Escape restores the previous context and Enter keeps the
+    /// current results.
+    fn edit_filter(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char(c) => self.filter.push(c),
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Enter => {
+                self.search = None;
+                return;
+            }
+            KeyCode::Esc => {
+                if let Some(position) = self.search.take() {
+                    self.restore_position(position);
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.merge();
+    }
+
+    /// Start a fresh controller lookup without discarding a paused log.
+    fn open_details(&mut self) {
+        let mut view = DetailView::default();
+        view.refresh.request(PREVIEW_DELAY);
+        self.details = Some(view);
+    }
+
+    /// Clamp navigation to the wrapped lines measured by the details renderer.
+    fn scroll_details(&mut self, key: KeyCode) {
+        let Some(view) = &mut self.details else {
+            return;
+        };
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.scroll = view.scroll.saturating_add(1).min(view.bottom)
+            }
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(view.page),
+            KeyCode::PageDown => {
+                view.scroll = view.scroll.saturating_add(view.page).min(view.bottom)
+            }
+            KeyCode::Home | KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => view.scroll = view.bottom,
+            _ => {}
+        }
+    }
+}
