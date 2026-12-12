@@ -1,0 +1,67 @@
+//! Render the job list and its keyboard controls.
+
+use crate::App;
+use ratatui::{
+    Frame,
+    layout::{Constraint::*, Layout},
+    style::Stylize,
+    text::Line,
+    widgets::{Cell, Row, Table},
+};
+
+/// Lay out the dashboard within the current terminal size.
+pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
+    let [header, area, footer] =
+        Layout::vertical([Length(1), Fill(1), Length(1)]).areas(frame.area());
+    frame.render_widget(
+        Line::from(vec![
+            " SlurmLens  ".cyan().bold(),
+            host.into(),
+            "   ".into(),
+            app.status.as_str().yellow(),
+        ]),
+        header,
+    );
+    let mut widths = vec![Length(13), Fill(1), Length(12)];
+    if area.width >= 55 {
+        widths.push(Length(12));
+    }
+    if area.width >= 75 {
+        widths.push(Length(20));
+    }
+    let columns = widths.len();
+    let rows = app.jobs.iter().map(|job| {
+        let state = match job.state.as_str() {
+            "RUNNING" => job.state.as_str().green(),
+            "PENDING" => job.state.as_str().yellow(),
+            _ => job.state.as_str().cyan(),
+        };
+        Row::new(
+            [
+                Cell::from(job.id.as_str()),
+                job.name.as_str().into(),
+                state.into(),
+                job.time.as_str().into(),
+                job.node.as_str().into(),
+            ]
+            .into_iter()
+            .take(columns),
+        )
+    });
+    let table = Table::new(rows, widths)
+        .header(
+            Row::new(
+                ["JOB ID", "NAME", "STATE", "TIME", "NODE / REASON"]
+                    .into_iter()
+                    .take(columns),
+            )
+            .bold(),
+        )
+        .highlight_symbol("› ")
+        .row_highlight_style(ratatui::style::Style::new().reversed());
+    frame.render_stateful_widget(table, area, &mut app.table);
+    frame.render_widget(
+        Line::from(" ↑↓ select    r refresh    q quit").cyan(),
+        footer,
+    );
+}
