@@ -1,10 +1,13 @@
-//! Read-only Slurm commands, response parsing and SSH query lifetimes.
+//! Read-only Slurm commands, response parsing and the shared SSH connection.
 
 use std::{
+    fs,
     io::{self, Read},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
     process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Fetch active jobs with the free-form job name last.
@@ -59,6 +62,73 @@ tail -c 65536 -- "$logfile""#
     ))
 }
 
+/// Session-owned SSH control socket. Concurrent dashboard instances use separate directories
+/// and close only their own master on drop.
+pub struct Connection<'a> {
+    host: &'a str,
+    socket: PathBuf,
+}
+
+impl<'a> Connection<'a> {
+    pub fn new(host: &'a str) -> io::Result<Self> {
+        // A short, private path keeps concurrent instances and user sockets separate.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/slurmlens-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self {
+            host,
+            socket: dir.join("control"),
+        })
+    }
+
+    fn ssh(&self) -> Command {
+        let mut ssh = Command::new("ssh");
+        ssh.args(["-nT", "-oBatchMode=yes", "-S"]).arg(&self.socket);
+        ssh
+    }
+
+    /// Spawn a command and start draining both pipes immediately. The event loop collects
+    /// completion through [Query::poll].
+    pub fn start(&self, command: &str) -> io::Result<Query> {
+        let mut child = self
+            .ssh()
+            .args([
+                "-oControlMaster=auto",
+                "-oControlPersist=5m",
+                "--",
+                self.host,
+                command,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Query {
+            stdout: drain(child.stdout.take().unwrap()),
+            stderr: drain(child.stderr.take().unwrap()),
+            ssh: Ssh(child),
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        if self.socket.exists() {
+            let _ = self
+                .ssh()
+                .args(["-O", "exit", "--", self.host])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_file(&self.socket);
+        }
+        let _ = fs::remove_dir(self.socket.parent().unwrap());
+    }
+}
+
 /// Own the local SSH child so cancellation also reaps the process.
 struct Ssh(Child);
 
@@ -89,22 +159,6 @@ pub struct Query {
 }
 
 impl Query {
-    /// Spawn a command and start draining both pipes immediately. The event loop collects
-    /// completion through [Query::poll].
-    pub fn start(host: &str, command: &str) -> io::Result<Self> {
-        let mut child = Command::new("ssh")
-            .args(["-nT", "-oBatchMode=yes", "--", host, command])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        Ok(Self {
-            stdout: drain(child.stdout.take().unwrap()),
-            stderr: drain(child.stderr.take().unwrap()),
-            ssh: Ssh(child),
-            started: Instant::now(),
-        })
-    }
-
     /// Leave unfinished work in the slot. Take it on completion or after 15 seconds, returning
     /// stdout on success or the first diagnostic on failure.
     pub fn poll(slot: &mut Option<Self>) -> Option<io::Result<String>> {

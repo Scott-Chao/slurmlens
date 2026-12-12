@@ -9,7 +9,7 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     widgets::TableState,
 };
-use slurm::{Job, Query};
+use slurm::{Connection, Job, Query};
 use std::{
     io,
     time::{Duration, Instant},
@@ -81,11 +81,12 @@ impl App {
 
 /// Process input and collect SSH results without blocking on the remote queue.
 fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<()> {
+    let connection = Connection::new(host)?;
     let mut app = App {
         status: "Refreshing…".into(),
         ..App::default()
     };
-    let mut queue = Some(Query::start(host, slurm::QUEUE)?);
+    let mut queue = Some(connection.start(slurm::QUEUE)?);
     'draw: loop {
         terminal.draw(|frame| ui::draw(frame, host, &mut app))?;
         while queue.is_some() || app.due.is_some() || app.log.is_some() {
@@ -99,7 +100,7 @@ fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<(
             if app.due.is_some_and(|due| Instant::now() >= due) {
                 app.due = None;
                 let id = &app.selected().unwrap().id;
-                match slurm::log_command(id, app.stderr).and_then(|cmd| Query::start(host, &cmd)) {
+                match slurm::log_command(id, app.stderr).and_then(|cmd| connection.start(&cmd)) {
                     Ok(query) => app.log = Some(query),
                     Err(error) => {
                         app.preview = error.to_string();
@@ -128,7 +129,7 @@ fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<(
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 KeyCode::Char('r') if queue.is_none() => {
-                    queue = Some(Query::start(host, slurm::QUEUE)?);
+                    queue = Some(connection.start(slurm::QUEUE)?);
                     app.status = "Refreshing…".into();
                 }
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {
