@@ -39,6 +39,26 @@ pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
         .collect()
 }
 
+/// Resolve the selected stream through the controller and read its tail.
+pub fn log_command(id: &str, stderr: bool) -> io::Result<String> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c == b'_' || c == b'+')
+    {
+        return Err(io::Error::other("Unsupported job ID"));
+    }
+    let field = if stderr { "StdErr" } else { "StdOut" };
+    Ok(format!(
+        r#"info=$(scontrol show job {id}) || exit 1
+logfile=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*{field}=//p')
+case "$logfile" in
+    ''|none|'(null)') echo '{field} path unavailable' >&2; exit 1 ;;
+esac
+tail -c 65536 -- "$logfile""#
+    ))
+}
+
 /// Own the local SSH child so cancellation also reaps the process.
 struct Ssh(Child);
 
@@ -54,7 +74,9 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<io::Result<String>>
     thread::spawn(move || {
         let mut bytes = Vec::new();
         pipe.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        text.retain(|c| c == '\n' || !c.is_control());
+        Ok(text)
     })
 }
 
@@ -117,4 +139,10 @@ fn filter_jobs_and_keep_array_ids() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, "8_2");
     assert_eq!(jobs[0].name, "test-a|b");
+}
+
+#[test]
+fn only_job_ids_enter_the_remote_command() {
+    assert!(log_command("8_2", true).unwrap().contains("StdErr="));
+    assert!(log_command("1; echo unexpected", false).is_err());
 }

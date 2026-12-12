@@ -6,13 +6,13 @@ use ratatui::{
     layout::{Constraint::*, Layout},
     style::Stylize,
     text::Line,
-    widgets::{Cell, Row, Table},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
 };
 
 /// Lay out the dashboard within the current terminal size.
 pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
-    let [header, area, footer] =
-        Layout::vertical([Length(1), Fill(1), Length(1)]).areas(frame.area());
+    let [header, area, preview, footer] =
+        Layout::vertical([Length(1), Fill(1), Fill(1), Length(1)]).areas(frame.area());
     frame.render_widget(
         Line::from(vec![
             " SlurmLens  ".cyan().bold(),
@@ -60,8 +60,31 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         .highlight_symbol("› ")
         .row_highlight_style(ratatui::style::Style::new().reversed());
     frame.render_stateful_widget(table, area, &mut app.table);
+    if let Some(job) = app.selected() {
+        let stream = if job.state == "PENDING" {
+            "pending"
+        } else if app.stderr {
+            "stderr"
+        } else {
+            "stdout"
+        };
+        let title = format!(" {} · {stream} · {} ", job.id, job.name);
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .title(title.cyan().bold());
+        let height = preview.height.saturating_sub(1).min(80);
+        let mut lines: Vec<_> = app
+            .preview
+            .lines()
+            .rev()
+            .take(height as usize)
+            .map(Line::from)
+            .collect();
+        lines.reverse();
+        frame.render_widget(Paragraph::new(lines).block(block), preview);
+    }
     frame.render_widget(
-        Line::from(" ↑↓ select    r refresh    q quit").cyan(),
+        Line::from(" ↑↓ select   e stdout/stderr   r refresh   q quit").cyan(),
         footer,
     );
 }
