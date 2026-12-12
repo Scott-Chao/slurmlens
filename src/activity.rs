@@ -186,6 +186,23 @@ impl Activity {
     /// Compare against a fixed visit throughout the session. Only opening the
     /// dashboard or explicitly resetting it writes a baseline for the next visit.
     pub fn update(&mut self, live: &[Job], history: &[Job], dir: Option<&Path>) {
+        self.update_with(live, history, |snapshot| {
+            if snapshot.scope.cluster.is_empty() || snapshot.scope.user.is_empty() {
+                return Err(std::io::Error::other("Cluster identity unavailable"));
+            }
+            let dir = dir.ok_or_else(|| std::io::Error::other("No local state directory"))?;
+            visits::record(dir, snapshot.clone())
+        });
+    }
+
+    /// Only initialization and reset invoke the checkpoint callback. Offline sessions
+    /// can supply a simulated previous visit without accessing the filesystem.
+    pub(crate) fn update_with(
+        &mut self,
+        live: &[Job],
+        history: &[Job],
+        checkpoint: impl FnOnce(&Visit) -> std::io::Result<Option<Visit>>,
+    ) {
         // The older snapshot bounds the period covered by both queries.
         let now = self.queue_at.min(self.history_at);
         if now <= 0 {
@@ -214,12 +231,7 @@ impl Activity {
         }
         snapshot.carry_missing(&self.observed);
         if self.baseline.is_none() || self.reset {
-            let previous = if self.scope.cluster.is_empty() || self.scope.user.is_empty() {
-                Err(std::io::Error::other("Cluster identity unavailable"))
-            } else {
-                dir.ok_or_else(|| std::io::Error::other("No local state directory"))
-                    .and_then(|dir| visits::record(dir, snapshot.clone()))
-            };
+            let previous = checkpoint(&snapshot);
             self.warning = previous
                 .as_ref()
                 .err()

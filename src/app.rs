@@ -1,6 +1,7 @@
 //! Shared application state. Input changes the selection and schedules work.
 //! Polling updates snapshots, then the UI renders them without starting SSH queries.
 mod activity_ui;
+mod demo;
 mod input;
 mod polling;
 mod resource_ui;

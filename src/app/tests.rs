@@ -194,3 +194,75 @@ fn quit_key_respects_search_details_and_reader() {
     assert!(app.reader.is_none());
     assert!(app.handle_key(quit.into()).is_break());
 }
+
+/// Run the same key routing as the terminal and ensure no background work is left.
+fn demo_key(app: &mut App, key: KeyCode) {
+    assert!(app.handle_key(key.into()).is_continue());
+    app.tick_demo();
+    assert!(app.next_wait().is_none());
+}
+
+#[test]
+fn demo_drills_from_failure_group_to_logs_and_details() {
+    use KeyCode::*;
+    let mut app = App::demo();
+    assert_eq!(app.activity.new_failures, 17);
+    assert_eq!(app.activity.highlights.groups[0].members.len(), 12);
+    for key in [Char('s'), Enter, Enter] {
+        demo_key(&mut app, key);
+    }
+    assert_eq!(app.selected().unwrap().id, "84231_107");
+    assert!(app.stderr && app.preview.contains("FileNotFoundError"));
+    demo_key(&mut app, Char('e'));
+    assert!(app.preview.contains("batch"));
+    demo_key(&mut app, Char('d'));
+    assert!(
+        app.details
+            .as_ref()
+            .unwrap()
+            .data
+            .stderr
+            .ends_with("84231_107.err")
+    );
+    demo_key(&mut app, Esc);
+    demo_key(&mut app, Esc);
+    assert_eq!(app.tab, super::Tab::Activity);
+    assert_eq!(app.activity.selected().unwrap().id, "84231_107");
+}
+
+#[test]
+fn demo_accounting_refresh_and_reset_are_session_only() {
+    use crate::activity::Kind;
+    let mut app = App::demo();
+    assert_eq!(app.activity.counts[&Kind::Accounting], 1);
+    assert!(!app.activity.incomplete);
+    for _ in 0..2 {
+        demo_key(&mut app, KeyCode::Char('r'));
+        assert!(!app.activity.counts.contains_key(&Kind::Accounting));
+        assert_eq!(app.recent.iter().filter(|job| job.id == "84190").count(), 1);
+    }
+    demo_key(&mut app, KeyCode::Char('C'));
+    assert!(app.activity.events.is_empty() && app.activity.warning.is_empty());
+    demo_key(&mut app, KeyCode::Char('T'));
+    assert!(app.activity.incomplete);
+    assert_eq!(app.activity.counts[&Kind::Cancelled], 1);
+    assert_eq!(app.activity.new_failures, 0);
+    assert_eq!(App::demo().activity.new_failures, 17);
+}
+
+#[test]
+fn demo_array_filter_and_resource_usage_are_independent() {
+    let mut app = App::demo();
+    demo_key(&mut app, KeyCode::Tab);
+    for c in "/84231_".chars() {
+        demo_key(&mut app, KeyCode::Char(c));
+    }
+    demo_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.jobs.len(), 128);
+    demo_key(&mut app, KeyCode::Tab);
+    let res = &app.resources;
+    assert_eq!(res.usage.allocated.gpu, 12);
+    assert_eq!(res.usage.pending.gpu, 8);
+    assert_eq!(res.nodes.summary.partitions["h100"].free, 2);
+    assert_eq!(res.catalog.as_ref().unwrap().limits.len(), 3);
+}

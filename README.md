@@ -2,6 +2,21 @@
 
 Browse active Slurm jobs and the last 24 hours of history and preview their logs over SSH.
 
+## Try it offline
+
+Run `slurmlens --demo` (or `cargo run -- --demo` from source). The **DEMO** dashboard
+uses a reproducible snapshot without loading configuration, contacting SSH or
+reading or writing visit records. Restart to restore the initial scenario.
+
+- Press `s`, Enter, Enter to inspect a group of failures and read one task's
+  stderr. Press `d` for details and Esc to step back.
+- In Activity, press `r` then Home to see the delayed record for job `84190`.
+  The simulation stays paused between actions. Shift+C resets the comparison in memory. Try Shift+T for 24h.
+- In Jobs, search for `84231_` to see the array. Tab to Resources to inspect
+  partition capacity and per-user QoS limits.
+
+## Connect to a cluster
+
 Create `~/.config/slurmlens/config.toml`. If `XDG_CONFIG_HOME` is an absolute path,
 use `$XDG_CONFIG_HOME/slurmlens/config.toml` instead.
 
