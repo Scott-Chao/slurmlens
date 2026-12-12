@@ -27,7 +27,11 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     if list > 0 {
         draw_jobs(frame, table, app);
     }
-    draw_preview(frame, preview, app);
+    if app.details.is_some() {
+        draw_details(frame, preview, app);
+    } else {
+        draw_preview(frame, preview, app);
+    }
     draw_footer(frame, footer, app);
 }
 
@@ -170,6 +174,197 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, area, &mut app.table);
 }
 
+fn known(value: &str) -> &str {
+    match value {
+        "" | "Unknown" | "N/A" | "(null)" => "—",
+        other => other,
+    }
+}
+
+/// Wrap long paths for the details panel without discarding their final components.
+fn path_lines(label: &str, path: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut label = label;
+    let clean = path.replace(char::is_control, " ");
+    let mut rest = clean.as_str();
+    let available = width.saturating_sub(12).max(4);
+    while !rest.is_empty() {
+        let mut used = 0;
+        let mut end = 0;
+        for grapheme in Line::from(rest).styled_graphemes(Style::default()) {
+            used += Line::from(grapheme.symbol).width();
+            if used > available {
+                break;
+            }
+            end += grapheme.symbol.len();
+        }
+        if end == 0 {
+            end = rest.len();
+        }
+        if end < rest.len()
+            && let Some(slash) = rest[..end].rfind('/')
+            && slash > 0
+        {
+            end = slash + 1;
+        }
+        lines.push(Line::from(vec![
+            format!("{label:<12}").fg(MUTED),
+            rest[..end].to_owned().fg(TEXT),
+        ]));
+        rest = &rest[end..];
+        label = "";
+    }
+    lines
+}
+
+/// Combine recorded job fields with controller data and measure the scrollable area after
+/// layout.
+fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(job) = app.selected() else { return };
+    let view = app.details.as_ref().unwrap();
+    let refresh = &view.refresh;
+    let mut block = panel(frame, app.reader.is_some())
+        .padding(Padding::horizontal(1))
+        .title(format!(" Details · {} ", job.id).fg(BLUE).bold());
+    let status = if !refresh.error.is_empty() {
+        "Unavailable"
+    } else if refresh.updated.is_empty() {
+        "Loading…"
+    } else {
+        &refresh.updated
+    };
+    if area.width as usize > job.id.len() + status.len() + 18 {
+        block = block.title(Line::from(format!(" {status} ").fg(MUTED)).right_aligned());
+    }
+    let body = block.inner(area);
+    frame.render_widget(block, area);
+    if body.is_empty() {
+        return;
+    }
+    let data = if job.end.is_empty() {
+        &view.data
+    } else {
+        &job.details
+    };
+    let path = |stderr| {
+        app.paths
+            .get(&(job.id.clone(), stderr))
+            .unwrap_or(if stderr {
+                &view.data.stderr
+            } else {
+                &view.data.stdout
+            })
+    };
+    let state = if data.controller_state.is_empty() {
+        &job.state
+    } else {
+        &data.controller_state
+    };
+    let pending = state == "PENDING";
+    let gpus = crate::gpu::gpus(&data.tres)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let width = usize::from(body.width);
+    let field = |label: &str, value: &str| {
+        Line::from(vec![
+            format!("{label:<12}").fg(MUTED),
+            known(value).to_owned().fg(TEXT),
+        ])
+    };
+    let mut lines = vec![Line::from(vec![
+        format!("{:<12}", job.state).fg(state_color(job)).bold(),
+        job.name.clone().bold(),
+    ])];
+    if state != &job.state {
+        lines.push(field("Controller", state));
+    }
+    let resources = if pending { "Requested" } else { "Allocated" };
+    let mut resource_line = Line::from(format!("{resources:<12}").fg(MUTED));
+    for (label, value) in [
+        ("GPUs", gpus.as_str()),
+        ("CPUs", data.resource("cpu")),
+        ("Memory", data.resource("mem")),
+    ] {
+        let item_width = label.len() + 1 + known(value).len();
+        if resource_line.width() > 12 {
+            if resource_line.width() + 4 + item_width > width {
+                lines.push(resource_line);
+                resource_line = Line::from("            ");
+            } else {
+                resource_line.push_span("    ");
+            }
+        }
+        resource_line.push_span(format!("{label} ").fg(MUTED));
+        resource_line.push_span(known(value).to_owned().bold());
+    }
+    lines.push(resource_line);
+    let mut pair = |mut left: Line<'static>, right: Line<'static>| {
+        let column = width / 2;
+        if width >= 66 && left.width() + 3 <= column && column + right.width() <= width {
+            left.push_span(" ".repeat(column - left.width()));
+            left.spans.extend(right.spans);
+            lines.push(left);
+        } else {
+            lines.extend([left, right]);
+        }
+    };
+    pair(
+        field("Partition", &data.partition),
+        field(
+            if job.state == "PENDING" {
+                "Reason"
+            } else {
+                "Nodes"
+            },
+            &job.node,
+        ),
+    );
+    pair(
+        field("Submitted", &data.submit),
+        field(if pending { "Est. start" } else { "Started" }, &data.start),
+    );
+    pair(
+        field("Time limit", &data.limit),
+        field("Elapsed", &job.time),
+    );
+    if !job.end.is_empty() {
+        pair(field("Ended", &job.end), field("Exit code", &job.exit));
+    }
+    lines.push(Line::from("─".repeat(width)).fg(EDGE));
+    for (label, value) in [
+        ("WorkDir", data.workdir.as_str()),
+        ("stdout", path(false)),
+        ("stderr", path(true)),
+    ] {
+        lines.extend(path_lines(label, known(value), width));
+    }
+    if !refresh.error.is_empty() {
+        let error = if refresh.error.to_lowercase().contains("invalid job") {
+            "Job no longer in controller · uncached paths unavailable"
+        } else {
+            &refresh.error
+        };
+        lines.push(Line::from(error).fg(AMBER));
+        if !refresh.updated.is_empty() {
+            lines.push(
+                Line::from(format!("Last controller update · {}", refresh.updated)).fg(MUTED),
+            );
+        }
+    }
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let page = body.height;
+    let bottom = paragraph
+        .line_count(body.width)
+        .saturating_sub(page as usize)
+        .min(u16::MAX as usize) as u16;
+    let scroll = view.scroll.min(bottom);
+    frame.render_widget(paragraph.scroll((scroll, 0)), body);
+    let view = app.details.as_mut().unwrap();
+    view.page = page;
+    view.bottom = bottom;
+    view.scroll = scroll;
+}
+
 /// Display the latest tail or the frozen reader snapshot. Update scrolling bounds using
 /// rendered lines.
 fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -224,11 +419,14 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         let detail = if job.end.is_empty() {
             " Waiting for accounting".into()
         } else if body.width < 72 {
-            format!(" {} · exit {} · {}", job.state, job.exit, job.workdir)
+            format!(
+                " {} · exit {} · {}",
+                job.state, job.exit, job.details.workdir
+            )
         } else {
             format!(
                 " {} · exit {} · ended {} · {}",
-                job.state, job.exit, job.end, job.workdir
+                job.state, job.exit, job.end, job.details.workdir
             )
         };
         frame.render_widget(Line::from(detail).bold(), info);
@@ -308,11 +506,28 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(Line::from(input).fg(AMBER), area);
         return;
     }
-    let keys: &[_] = if app.reader.is_some() {
+    let keys: &[_] = if app.details.is_some() && app.reader.is_none() {
+        &[
+            ("↑↓", "select"),
+            ("d", "logs"),
+            ("/", "filter"),
+            ("PgUp/Dn", "page"),
+            ("Enter", "expand log"),
+            ("r", "refresh"),
+        ]
+    } else if app.details.is_some() {
+        &[
+            ("Esc", "back"),
+            ("↑↓", "scroll"),
+            ("PgUp/Dn", "page"),
+            ("r", "refresh"),
+        ]
+    } else if app.reader.is_some() {
         &[
             ("↑↓", "scroll"),
             ("g/G", "ends"),
             ("Esc", "back"),
+            ("d", "details"),
             ("e", "stream"),
             ("PgUp/Dn", "page"),
             ("r", "refresh"),
@@ -322,6 +537,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("↑↓", "select"),
             ("/", "filter"),
             ("Enter", "expand"),
+            ("d", "details"),
             ("q", "quit"),
             ("e", "stream"),
             ("r", "refresh"),
@@ -348,5 +564,126 @@ fn log_styling_preserves_text() {
         "",
     ] {
         assert_eq!(log_line(text).to_string(), text);
+    }
+}
+
+#[test]
+fn details_scroll_independently_and_return_to_paused_log() {
+    use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
+    let mut app = App {
+        live: crate::slurm::jobs("1|RUNNING|0|n|same\n2_1|RUNNING|0|n|same", ""),
+        filter: "same".into(),
+        ..App::default()
+    };
+    app.merge();
+    app.move_by(1);
+    *app.table.offset_mut() = 1;
+    app.paths
+        .insert(("2_1".into(), false), "/cached/out".into());
+    app.reader = Some(crate::Reader {
+        paused: Some((5, "snapshot".into())),
+        ..Default::default()
+    });
+    app.open_details();
+    app.details.as_mut().unwrap().data =
+        crate::slurm::Details::controller("JobState=RUNNING\n TRES=cpu=4,gres/gpu=2,mem=16G");
+    let mut terminal = Terminal::new(TestBackend::new(42, 13)).unwrap();
+    terminal.draw(|f| draw(f, "lab", &mut app)).unwrap();
+    app.scroll_details(KeyCode::End);
+    terminal.draw(|f| draw(f, "lab", &mut app)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("/cached/out"));
+    app.details = None;
+    assert_eq!(app.selected().unwrap().id, "2_1");
+    assert_eq!(app.table.offset(), 1);
+    assert_eq!(app.filter, "same");
+    assert_eq!(app.reader.unwrap().paused.unwrap().0, 5);
+}
+
+#[test]
+fn details_replace_only_logs_and_follow_selection() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App {
+        live: crate::slurm::jobs("1|PENDING|0|Priority|same\n2|RUNNING|0|node|same", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.open_details();
+    app.details.as_mut().unwrap().data = crate::slurm::Details::controller(
+        "JobState=PENDING\n TRES=cpu=4,gres/gpu=0\n WorkDir=/first",
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut render = |app: &mut App| -> String {
+        terminal.draw(|f| draw(f, "lab", app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    };
+    let text = render(&mut app);
+    assert!(text.contains("Jobs") && text.contains("Details · 1"));
+    assert!(text.contains("Requested   GPUs 0") && text.contains("/first"));
+    app.move_by(1);
+    let text = render(&mut app);
+    assert!(text.contains("Details · 2") && text.contains("Allocated   GPUs —"));
+    assert!(!text.contains("/first"));
+}
+
+#[test]
+fn detail_columns_adapt_to_terminal_width() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App {
+        live: crate::slurm::jobs("8134|RUNNING|18:32|gpu-01|probe-gen", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.open_details();
+    let view = app.details.as_mut().unwrap();
+    view.refresh.updated = "16:37:40".into();
+    view.data = crate::slurm::Details::controller(
+        "JobState=RUNNING
+   Partition=compute
+   SubmitTime=2026-12-12T14:20:00
+   StartTime=2026-12-12T16:19:08
+   TimeLimit=1-00:00:00
+   TRES=cpu=16,gres/gpu=2,mem=128G
+   WorkDir=/scratch/research/实验/december/probe-generation
+   StdOut=/scratch/research/experiments/december/probe-generation/logs/8134.stdout
+   StdErr=/scratch/research/experiments/december/probe-generation/logs/8134.stderr",
+    );
+    for width in [80, 48] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 31)).unwrap();
+        terminal.draw(|f| draw(f, "lab", &mut app)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect();
+        let rows = &rows[rows
+            .iter()
+            .position(|row| row.contains("Details ·"))
+            .unwrap()..];
+        let find = |s: &str| {
+            rows.iter()
+                .find(|row| row.contains(s))
+                .unwrap()
+                .find(s)
+                .unwrap()
+        };
+        assert!(rows.iter().any(|row| row.contains("8134.stdout")));
+        assert_eq!(find("compute"), find("2026-12-12T14"));
+        assert_eq!(find("gpu-01"), find("2026-12-12T16"));
+        assert_eq!(find("compute") == find("gpu-01"), width == 48);
     }
 }

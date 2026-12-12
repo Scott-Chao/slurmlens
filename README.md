@@ -32,6 +32,15 @@ PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
 arrive. Press g to jump to the top, G to resume at the latest output, and
 Esc or q to return to the same row.
 
+Press d to switch the Logs panel to job details. Use ↑/↓ in the list to
+compare jobs and PageUp/PageDown to scroll details. Press d or Esc to return
+to logs. In the expanded reader, d preserves your reading position.
+
+Details show requested GPUs, CPUs and memory for pending jobs and allocated
+resources for running and historical jobs. A dash means the value is unknown.
+The panel also shows the partition, timing, working directory and available
+stdout and stderr paths.
+
 Active jobs appear first. History loads separately and is sorted by end time.
 ACCOUNTING means the selected job left the queue before its final state arrived.
 Failed jobs open stderr by default. SlurmLens remembers resolved paths during

@@ -1,6 +1,7 @@
 //! Dashboard state, keyboard input and the terminal event loop.
 
 mod config;
+mod gpu;
 mod refresh;
 mod slurm;
 mod theme;
@@ -56,6 +57,17 @@ impl Reader {
     }
 }
 
+/// Controller data and independent scroll bounds for the panel that temporarily replaces the
+/// log.
+#[derive(Default)]
+struct DetailView {
+    refresh: Refresh,
+    data: slurm::Details,
+    scroll: u16,
+    bottom: u16,
+    page: u16,
+}
+
 /// Saved filter and selection for cancelling a local search.
 struct Search {
     previous: String,
@@ -79,6 +91,7 @@ struct App {
     preview: String,
     log: Refresh,
     reader: Option<Reader>,
+    details: Option<DetailView>,
     filter: String,
     search: Option<Search>,
 }
@@ -113,7 +126,7 @@ impl App {
         }
         let query = self.filter.trim().to_lowercase();
         if !query.is_empty() {
-            // A state change must not replace the open log with another match.
+            // A state change must not replace the open view with another match.
             let pinned = self.reader.as_ref().and(self.selected());
             jobs.retain(|job| {
                 pinned.is_some_and(|old| old.id == job.id)
@@ -125,7 +138,8 @@ impl App {
         self.replace(jobs);
     }
 
-    /// Preserve selection by full job ID when the queue changes order.
+    /// Reconcile selection by job ID across refreshes. Preserve a valid log snapshot and
+    /// refresh details if the selected job changes state.
     fn replace(&mut self, jobs: Vec<Job>) {
         let old = self.selected();
         let index = old.and_then(|old| jobs.iter().position(|job| job.id == old.id));
@@ -135,6 +149,13 @@ impl App {
         let finished = old
             .zip(index)
             .is_some_and(|(old, i)| old.end.is_empty() && !jobs[i].end.is_empty());
+        if self.details.is_some()
+            && old
+                .zip(index)
+                .is_none_or(|(old, i)| old.state != jobs[i].state)
+        {
+            self.open_details();
+        }
         let next = index.unwrap_or(0);
         let failed = jobs.get(next).is_some_and(Job::failed);
         // A newly failed job defaults to stderr unless the user is reading a frozen log.
@@ -156,6 +177,7 @@ impl App {
         self.log = Refresh::default();
         if self.selected().is_none() {
             self.reader = None;
+            self.details = None;
         } else if let Some(reader) = &mut self.reader {
             reader.paused = None;
         }
@@ -169,12 +191,15 @@ impl App {
         };
     }
 
-    /// Move the cursor within the current job list.
+    /// Change rows within the visible list and schedule data for the newly selected job.
     fn move_by(&mut self, delta: isize) {
         if let Some(index) = self.table.selected() {
             let next = index.saturating_add_signed(delta).min(self.jobs.len() - 1);
             if next != index {
                 self.table.select(Some(next));
+                if self.details.is_some() {
+                    self.open_details();
+                }
                 self.stderr = self.jobs[next].failed();
                 self.schedule_preview();
             }
@@ -211,6 +236,9 @@ impl App {
                 {
                     *self.table.offset_mut() = search.offset;
                     if self.table.selected() != Some(index) || self.stderr != search.stderr {
+                        if self.details.is_some() {
+                            self.open_details();
+                        }
                         self.table.select(Some(index));
                         self.stderr = search.stderr;
                         self.schedule_preview();
@@ -223,10 +251,38 @@ impl App {
         self.merge();
     }
 
+    /// Start a fresh controller lookup without discarding a paused log.
+    fn open_details(&mut self) {
+        let mut view = DetailView::default();
+        view.refresh.request(Duration::from_millis(250));
+        self.details = Some(view);
+    }
+
+    /// Clamp navigation to the wrapped lines measured by the details renderer.
+    fn scroll_details(&mut self, key: KeyCode) {
+        let view = self.details.as_mut().unwrap();
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.scroll = view.scroll.saturating_add(1).min(view.bottom)
+            }
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(view.page),
+            KeyCode::PageDown => {
+                view.scroll = view.scroll.saturating_add(view.page).min(view.bottom)
+            }
+            KeyCode::Home | KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => view.scroll = view.bottom,
+            _ => {}
+        }
+    }
+
     /// Request immediate updates for applicable sources. On startup the first queue result
     /// triggers history loading.
     fn refresh(&mut self) {
         self.queue.request(Duration::ZERO);
+        if let Some(view) = &mut self.details {
+            view.refresh.request(Duration::ZERO);
+        }
         if !self.queue.updated.is_empty() || !self.queue.error.is_empty() {
             self.history.request(Duration::ZERO);
         }
@@ -269,6 +325,21 @@ impl App {
             } else {
                 0
             };
+            if let Some(view) = &mut self.details {
+                let interval = if historical {
+                    0
+                } else {
+                    config.refresh_interval
+                };
+                if let Some(result) = view.refresh.poll(interval, || {
+                    connection.start(&slurm::detail_command(&key.0)?)
+                }) {
+                    if let Ok(info) = result {
+                        view.data = slurm::Details::controller(&info);
+                    }
+                    changed = true;
+                }
+            }
             let cached = self.paths.get(&key);
             if let Some(result) = self.log.poll(interval, || {
                 let command = slurm::log_command(&key.0, key.1, cached)?;
@@ -320,10 +391,15 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
         if app.tick(&connection, config) || redraw {
             terminal.draw(|frame| ui::draw(frame, &config.host, &mut app))?;
         }
-        let wait = [app.queue.wait(), app.history.wait(), app.log.wait()]
-            .into_iter()
-            .flatten()
-            .min();
+        let wait = [
+            app.queue.wait(),
+            app.history.wait(),
+            app.log.wait(),
+            app.details.as_ref().and_then(|view| view.refresh.wait()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if let Some(wait) = wait
             && !event::poll(wait)?
         {
@@ -339,13 +415,31 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
             }
             match key.code {
                 code if app.search.is_some() => app.edit_filter(code),
+                KeyCode::Esc | KeyCode::Char('q' | 'd') if app.details.is_some() => {
+                    app.details = None;
+                }
+                KeyCode::Char('r') => app.refresh(),
+                code if app.details.is_some()
+                    && (app.reader.is_some()
+                        || matches!(
+                            code,
+                            KeyCode::PageUp
+                                | KeyCode::PageDown
+                                | KeyCode::Home
+                                | KeyCode::End
+                                | KeyCode::Char('G')
+                        )) =>
+                {
+                    app.scroll_details(code)
+                }
+                KeyCode::Char('d') if app.selected().is_some() => app.open_details(),
                 KeyCode::Esc | KeyCode::Char('q') if app.reader.is_some() => {
                     app.reader = None;
                     app.merge();
                 }
                 KeyCode::Char('q') => break,
-                KeyCode::Char('r') => app.refresh(),
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {
+                    app.details = None;
                     app.stderr = key.code == KeyCode::Char('e') && !app.stderr;
                     app.schedule_preview();
                 }
@@ -357,7 +451,10 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
                     app.filter.clear();
                     app.merge();
                 }
-                KeyCode::Enter if app.selected().is_some() => app.reader = Some(Reader::default()),
+                KeyCode::Enter if app.selected().is_some() => {
+                    app.details = None;
+                    app.reader = Some(Reader::default());
+                }
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 _ => {}
@@ -438,7 +535,10 @@ fn live_then_accounting_then_failed_history() {
     app.live.clear();
     app.merge();
     assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
-    app.recent = slurm::history("4|FAILED|1|n|2026-12-12T01:00:00|1:0|/dir|test", "");
+    app.recent = slurm::history(
+        "4|FAILED|1|n|2026-12-12T01:00:00|1:0|p|submit|start|limit||/dir|test",
+        "",
+    );
     app.merge();
     assert!(app.stderr);
     assert_eq!(app.selected().unwrap().exit, "1:0");
@@ -487,7 +587,10 @@ fn open_log_survives_a_state_filter_change() {
     app.live.remove(0);
     app.merge();
     assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
-    app.recent = slurm::history("1|FAILED|1|n|2026-12-12T01:00:00|1:0|/dir|same", "");
+    app.recent = slurm::history(
+        "1|FAILED|1|n|2026-12-12T01:00:00|1:0|p|submit|start|limit||/dir|same",
+        "",
+    );
     app.merge();
     assert_eq!(app.selected().unwrap().id, "1");
     assert_eq!(app.preview, "first");

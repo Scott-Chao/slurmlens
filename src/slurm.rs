@@ -17,7 +17,7 @@ pub const QUEUE: &str = "squeue --me --array --noheader \
 
 /// Fetch job allocations over the last day without individual job steps.
 pub const HISTORY: &str = "SLURM_TIME_FORMAT=standard sacct --allocations --noheader --parsable2 \
-    --starttime now-1days --format=JobID,State,Elapsed,NodeList,End,ExitCode,WorkDir,JobName";
+    --starttime now-1days --format=JobID,State,Elapsed,NodeList,End,ExitCode,Partition,Submit,Start,Timelimit,AllocTRES,WorkDir,JobName";
 
 /// One queue or accounting row. Keep the full Slurm ID, including array indices, when matching
 /// snapshots and retrieving logs.
@@ -32,7 +32,72 @@ pub struct Job {
     /// An empty end time distinguishes live and unresolved jobs from accounting results.
     pub end: String,
     pub exit: String,
+    pub details: Details,
+}
+
+/// Additional fields from the controller or the accounting record retained after a job leaves
+/// the controller.
+#[derive(Clone, Default)]
+pub struct Details {
+    pub partition: String,
+    pub submit: String,
+    pub start: String,
+    pub limit: String,
+    pub controller_state: String,
+    pub tres: String,
     pub workdir: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Details {
+    /// Parse the job description returned by scontrol, including resource fields that vary
+    /// across Slurm versions.
+    pub fn controller(info: &str) -> Self {
+        let field = |name: &str| {
+            info.lines()
+                .filter(|line| {
+                    !matches!(
+                        line.trim_start().split_once('='),
+                        Some(("Command" | "WorkDir" | "StdOut" | "StdErr" | "Comment", _))
+                    )
+                })
+                .flat_map(str::split_whitespace)
+                .find_map(|item| item.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_default()
+        };
+        let path = |key: &str| {
+            info.lines()
+                .find_map(|line| line.trim_start().strip_prefix(key))
+                .filter(|value| !matches!(*value, "(null)" | "none"))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let tres = if field("JobState") == "PENDING" {
+            field("ReqTRES")
+        } else {
+            field("AllocTRES")
+        };
+        Self {
+            controller_state: field("JobState").into(),
+            partition: field("Partition").into(),
+            submit: field("SubmitTime").into(),
+            start: field("StartTime").into(),
+            limit: field("TimeLimit").into(),
+            // Slurm 21.08 reports a single TRES field.
+            tres: if tres.is_empty() { field("TRES") } else { tres }.into(),
+            workdir: path("WorkDir="),
+            stdout: path("StdOut="),
+            stderr: path("StdErr="),
+        }
+    }
+
+    pub fn resource(&self, key: &str) -> &str {
+        self.tres
+            .split(',')
+            .find_map(|item| item.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+    }
 }
 
 pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
@@ -67,7 +132,7 @@ pub fn history(output: &str, prefix: &str) -> Vec<Job> {
     let mut jobs: Vec<_> = output
         .lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(8, '|').map(str::trim);
+            let mut fields = line.splitn(13, '|').map(str::trim);
             let job = Job {
                 id: fields.next()?.into(),
                 state: fields.next()?.split_whitespace().next()?.into(),
@@ -75,7 +140,15 @@ pub fn history(output: &str, prefix: &str) -> Vec<Job> {
                 node: fields.next()?.into(),
                 end: fields.next()?.into(),
                 exit: fields.next()?.into(),
-                workdir: fields.next()?.into(),
+                details: Details {
+                    partition: fields.next()?.into(),
+                    submit: fields.next()?.into(),
+                    start: fields.next()?.into(),
+                    limit: fields.next()?.into(),
+                    tres: fields.next()?.into(),
+                    workdir: fields.next()?.into(),
+                    ..Details::default()
+                },
                 name: fields.next()?.into(),
             };
             (job.end.contains('T') && job.name.starts_with(prefix)).then_some(job)
@@ -85,13 +158,8 @@ pub fn history(output: &str, prefix: &str) -> Vec<Job> {
     jobs
 }
 
-/// Read up to 64 KiB from the chosen stream. The first query returns a path header and log
-/// bytes together so later reads can bypass the controller.
-pub fn log_command(id: &str, stderr: bool, cached: Option<&String>) -> io::Result<String> {
-    if let Some(path) = cached {
-        let quoted = path.replace('\'', "'\\''");
-        return Ok(format!("tail -c 65536 -- '{quoted}'"));
-    }
+/// Validate the job ID before embedding it in a remote shell command.
+pub fn detail_command(id: &str) -> io::Result<String> {
     if id.is_empty()
         || !id
             .bytes()
@@ -99,9 +167,20 @@ pub fn log_command(id: &str, stderr: bool, cached: Option<&String>) -> io::Resul
     {
         return Err(io::Error::other("Unsupported job ID"));
     }
+    Ok(format!("scontrol show job {id}"))
+}
+
+/// Read up to 64 KiB from the chosen stream. The first query returns a path header and log
+/// bytes together so later reads can bypass the controller.
+pub fn log_command(id: &str, stderr: bool, cached: Option<&String>) -> io::Result<String> {
+    if let Some(path) = cached {
+        let quoted = path.replace('\'', "'\\''");
+        return Ok(format!("tail -c 65536 -- '{quoted}'"));
+    }
+    let query = detail_command(id)?;
     let field = if stderr { "StdErr" } else { "StdOut" };
     Ok(format!(
-        r#"info=$(scontrol show job {id}) || exit 1
+        r#"info=$({query}) || exit 1
 logfile=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*{field}=//p')
 case "$logfile" in
     ''|none|'(null)') echo '{field} path unavailable' >&2; exit 1 ;;
@@ -253,14 +332,41 @@ fn only_job_ids_enter_the_remote_command() {
 #[test]
 fn history_uses_end_time_and_keeps_array_tasks() {
     let jobs = history(
-        "1|RUNNING|0|n|Unknown|0:0|/tmp|test
-2|CANCELLED by 1|1|n|2026-12-11T12:00:00|0:0|/tmp|test
-3_4|FAILED|2|n|2026-12-11T14:00:00|1:0|/work dir|test-a
-4|FAILED|2|n|2026-12-11T14:00:00|1:0|/tmp|other",
+        "1|RUNNING|0|n|Unknown|0:0|p|submit|start|limit||/tmp|test
+2|CANCELLED by 1|1|n|2026-12-11T12:00:00|0:0|p|submit|start|limit||/tmp|test
+3_4|FAILED|2|n|2026-12-11T14:00:00|1:0|p|submit|start|limit|cpu=4,gres/gpu=2|/work dir|test-a
+4|FAILED|2|n|2026-12-11T14:00:00|1:0|p|submit|start|limit||/tmp|other",
         "test",
     );
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].id, "3_4");
     assert!(jobs[0].failed());
+    assert_eq!(jobs[0].details.workdir, "/work dir");
+    assert_eq!(jobs[0].details.resource("gres/gpu"), "2");
     assert_eq!(jobs[1].state, "CANCELLED");
+}
+
+#[test]
+fn controller_preserves_paths_and_selects_resources_by_state() {
+    let pending = Details::controller(
+        "JobState=PENDING Reason=Priority
+   Partition=lab
+   RunTime=00:00:00 TimeLimit=01:00:00
+   TRES=cpu=4,mem=16G,gres/gpu=0
+   WorkDir=/work dir
+   StdOut=/work dir/out.log
+   StdErr=(null)",
+    );
+    assert_eq!(pending.partition, "lab");
+    assert_eq!(pending.limit, "01:00:00");
+    assert_eq!(pending.stdout, "/work dir/out.log");
+    assert!(pending.stderr.is_empty());
+    assert_eq!(crate::gpu::gpus(&pending.tres), Some(0));
+    assert_eq!(crate::gpu::gpus("cpu=2"), None);
+    for (state, count) in [("PENDING", 1), ("RUNNING", 3)] {
+        let data = Details::controller(&format!(
+            "JobState={state}\n ReqTRES=gres/gpu=1\n AllocTRES=gres/gpu:a=1,gres/gpu:b=2"
+        ));
+        assert_eq!(crate::gpu::gpus(&data.tres), Some(count));
+    }
 }
