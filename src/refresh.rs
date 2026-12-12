@@ -15,12 +15,19 @@ pub struct Refresh {
     /// Monotonic deadline for the next launch. Cleared while a query is running.
     due: Option<Instant>,
     failures: u32,
-    /// Local wall-clock label for the last successful command.
+    /// Local wall-clock label for the last successful command, independent of remote event
+    /// times.
     pub updated: String,
     pub error: String,
 }
 
 impl Refresh {
+    /// Count running and immediately due work. A future periodic refresh must not hold up a
+    /// manual Activity reset.
+    pub fn pending(&self) -> bool {
+        self.query.is_some() || self.due.is_some_and(|d| d <= Instant::now())
+    }
+
     /// Drop the running query and its deadline while preserving the previous result status.
     pub fn cancel(&mut self) {
         self.query = None;

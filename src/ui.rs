@@ -1,4 +1,4 @@
-//! Render the job list and its keyboard controls.
+//! Shared dashboard layout and Jobs panels. Activity and Resources draw their own content.
 
 use crate::{App, Job, theme::*};
 use ratatui::{
@@ -9,7 +9,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Padding, Paragraph, Row, Table, Wrap},
 };
 
-/// Lay out the dashboard within the current terminal size.
+/// Render shared status and tabs, then give the active page the remaining viewport.
 pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     let area = frame.area();
     frame
@@ -25,15 +25,28 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
             label.fg(MUTED)
         }
     };
-    frame.render_widget(
-        Line::from(vec![
-            " ".into(),
-            tab(" Jobs ", !app.resources.visible),
-            "  ".into(),
-            tab(" Resources ", app.resources.visible),
-        ]),
-        tabs,
-    );
+    let failures = app
+        .activity
+        .counts
+        .get(&crate::activity::Kind::Failed)
+        .copied()
+        .unwrap_or(0);
+    let mut tabs_line = Line::from(vec![" ".into(), tab(" Activity ", app.activity.visible)]);
+    if failures > 0 {
+        tabs_line.push_span(format!("({failures}) ").fg(RED).bold());
+    }
+    tabs_line.push_span(" ");
+    tabs_line.push_span(tab(
+        " Jobs ",
+        !app.resources.visible && !app.activity.visible,
+    ));
+    tabs_line.push_span("  ");
+    tabs_line.push_span(tab(" Resources ", app.resources.visible));
+    frame.render_widget(tabs_line, tabs);
+    if app.activity.visible {
+        crate::activity_ui::draw(frame, content, footer, app);
+        return;
+    }
     if app.resources.visible {
         crate::resource_ui::draw(frame, content, footer, &mut app.resources, &app.queue);
         return;
@@ -69,7 +82,7 @@ fn panel(frame: &Frame, focused: bool) -> Block<'static> {
     block.border_style(if focused { BLUE } else { EDGE })
 }
 
-/// Display the host and current refresh status.
+/// Show queue health and counts for the current context, or cluster identity on Resources.
 fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     let mut line = Line::from(vec![" SlurmLens  ".fg(TEXT).bold(), host.fg(MUTED)]);
     if app.resources.visible {
@@ -88,9 +101,9 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         )
     } else if app.queue.updated.is_empty() {
         "Refreshing…".into()
-    } else if app.jobs.is_empty() && app.history.updated.is_empty() {
+    } else if !app.activity.visible && app.jobs.is_empty() && app.history.updated.is_empty() {
         "Loading history…".into()
-    } else if app.jobs.is_empty() {
+    } else if !app.activity.visible && app.jobs.is_empty() {
         "No matching jobs".into()
     } else {
         String::new()
@@ -98,12 +111,15 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     if !status.is_empty() {
         line.push_span(format!("  {status}").fg(AMBER));
     } else {
-        let count = |state: &str| app.jobs.iter().filter(|j| j.state == state).count();
-        let failures = app.jobs.iter().filter(|j| j.failed()).count();
+        let jobs = if app.activity.visible {
+            &app.live
+        } else {
+            &app.jobs
+        };
+        let count = |state: &str| jobs.iter().filter(|j| j.state == state).count();
         let mut stats = Line::from(vec![
             format!("{} running  ", count("RUNNING")).fg(GREEN),
-            format!("{} pending  ", count("PENDING")).fg(AMBER),
-            format!("{failures} failed").fg(RED),
+            format!("{} pending", count("PENDING")).fg(AMBER),
         ])
         .bold();
         if app.history.updated.is_empty() {
@@ -112,7 +128,7 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         let width = area.width as usize;
         let clock = format!("   {} ", app.queue.updated);
         if line.width() + stats.width() + 2 > width {
-            stats = Line::from(format!("{} jobs", app.jobs.len()).fg(MUTED));
+            stats = Line::from(format!("{} jobs", jobs.len()).fg(MUTED));
         }
         if line.width() + stats.width() + clock.len() + 2 <= width {
             stats.push_span(clock.fg(MUTED));
@@ -139,7 +155,15 @@ fn state_color(job: &Job) -> Color {
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
     let position = app.table.selected().map_or(0, |i| i + 1);
     let index = format!(" {position}/{} ", app.jobs.len());
-    let mut title = Line::from(" Jobs ".fg(BLUE).bold());
+    let mut title = Line::from(
+        if app.inspection.is_some() {
+            " Jobs · Esc to Activity "
+        } else {
+            " Jobs "
+        }
+        .fg(BLUE)
+        .bold(),
+    );
     if !app.filter.is_empty() {
         title.push_span(format!(" /{} ", app.filter).fg(AMBER));
     }

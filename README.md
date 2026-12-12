@@ -26,7 +26,40 @@ and its local time stay visible. Retries back off to 2×, 4× and 8× the interv
 
 SlurmLens reuses a private OpenSSH connection and closes it on exit.
 
-Run `cargo run`. Use ↑/↓ to select a job, `e` to switch between stdout and
+Run `cargo run`. Tab and Shift+Tab cycle through Activity, Jobs and Resources.
+Press r to refresh and q to quit from a top-level tab.
+
+## Activity
+
+Activity opens first unless `show_gpu = true` selects Resources. The first
+successful queue and accounting snapshots establish a baseline. Later launches
+show events since the previous successful opening. Refreshes keep the current
+comparison point fixed. Press **Shift+C** in Activity to refresh both sources
+and start a new comparison. If a query fails the previous baseline stays in place.
+
+- Use ←/→ or h/l to filter by event and ↑/↓ or j/k to select a row. Esc
+  clears the event filter. The red count beside Activity tracks new failures.
+- Enter opens the corresponding job and its log preview. Press d for details.
+  Esc from the job list returns to Activity and restores the previous Jobs filter.
+- Submitted, Started, Completed, Failed and Cancelled count events. One job
+  can contribute several rows. Estimated start times are excluded. The state
+  column shows the latest known status. ACCOUNTING means the job left the
+  queue and its outcome is still unknown.
+- Event times use the login node's current UTC offset. Refresh clocks use
+  local time. History is limited to the last 24 hours. Earlier baselines show
+  partial coverage. Late accounting records retain their actual end time.
+  Requeued jobs may have a new submit time. Only runs visible in the current
+  Slurm queries can be tracked.
+
+Visit records live in `$XDG_STATE_HOME/slurmlens/visits.toml` or
+`~/.local/state/slurmlens/visits.toml`. Each SSH host, cluster, remote user
+and job prefix has its own comparison point. Records contain job IDs, states
+and times. Log contents stay out of this file. Deleting it resets visit history.
+If storage is unavailable, Activity works within the current session.
+
+## Jobs
+
+Use ↑/↓ to select a job, `e` to switch between stdout and
 stderr, `r` to refresh, and `q` to quit.
 
 Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
@@ -54,8 +87,7 @@ clears the applied filter.
 
 ## Resources
 
-Press Tab to switch between Jobs and Resources. The g key also switches tabs
-from the job list. Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
+Press g in the job list to open Resources directly. Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
 Esc returns to Jobs. Your filter, selection and paused log stay in place.
 
 - **My jobs** separates allocations from pending requests. It uses the configured

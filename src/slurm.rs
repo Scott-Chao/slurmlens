@@ -10,21 +10,36 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Try resource fields first. Mark the basic fallback for older Slurm installations.
+/// Print the remote clock first. Try timestamped rows, then resource-only rows, then basic job
+/// fields for older Slurm installations. Markers tell the parser which columns survived. Keep
+/// the free-form job name last.
 pub const QUEUE: &str = r#"
+date +%s
+export SLURM_TIME_FORMAT=%s
 queue() {
     squeue --me --array --noheader --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT --Format="$1"
 }
 base='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,'
-if data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,Name:0"); then
+if data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,SubmitTime:0|,StartTime:0|,Name:0"); then
+    echo '--timed--'
+    printf '%s\n' "$data"
+elif data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,Name:0"); then
     printf '%s\n' "$data"
 else
     echo '--jobs-only--'
     queue "${base}Name:0"
 fi"#;
 
-/// Fetch job allocations over the last day without individual job steps.
-pub const HISTORY: &str = "SLURM_TIME_FORMAT=standard sacct --allocations --noheader --parsable2 \
+/// Prepend the remote user and cluster to accounting output until the visit scope is known.
+pub const IDENTITY: &str = r#"
+user=$(id -un)
+cluster=$(scontrol show config | awk '$1=="ClusterName" {print $3; exit}')
+printf '%s|%s\n' "$user" "$cluster"
+"#;
+
+/// Ask for allocations over the last day, excluding individual steps. The clock and UTC offset
+/// precede the rows so local display does not depend on the workstation time zone.
+pub const HISTORY: &str = "date '+%s|%z'\nSLURM_TIME_FORMAT=%s sacct --allocations --noheader --parsable2 \
     --starttime now-1days --format=JobID,State,Elapsed,NodeList,End,ExitCode,Partition,Submit,Start,Timelimit,AllocTRES,WorkDir,JobName";
 
 /// One queue or accounting row. Keep the full Slurm ID, including array indices, when matching
@@ -41,6 +56,13 @@ pub struct Job {
     pub end: String,
     pub exit: String,
     pub details: Details,
+    /// Unix seconds on the cluster clock. Zero denotes an unavailable timestamp.
+    pub submitted: i64,
+    /// Actual start in Unix seconds. Pending jobs can report a predicted start, which is
+    /// ignored.
+    pub started: i64,
+    /// Unix seconds used for comparisons independently of the formatted end time.
+    pub ended: i64,
 }
 
 /// Additional fields from the controller or the accounting record retained after a job leaves
@@ -108,6 +130,7 @@ impl Details {
 /// Decode the queue body after its timestamp. Return prefix-matching rows and usage counters
 /// computed before filtering.
 pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) {
+    let timed = output.starts_with("--timed--\n");
     let basic = output.starts_with("--jobs-only--\n");
     let mut usage = crate::resources::Usage {
         prefix: prefix.into(),
@@ -115,10 +138,22 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) 
         ..Default::default()
     };
     let jobs = output
+        .trim_start_matches("--timed--\n")
         .lines()
         .filter(|line| !line.is_empty() && *line != "--jobs-only--")
         .filter_map(|line| {
-            let mut fields = line.splitn(if basic { 5 } else { 8 }, '|').map(str::trim);
+            let mut fields = line
+                .splitn(
+                    if basic {
+                        5
+                    } else if timed {
+                        10
+                    } else {
+                        8
+                    },
+                    '|',
+                )
+                .map(str::trim);
             let id = fields.next()?;
             let state = fields.next()?;
             let time = fields.next()?;
@@ -127,6 +162,13 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) 
                 ("", "", "")
             } else {
                 (fields.next()?, fields.next()?, fields.next()?)
+            };
+            let (submitted, started) = if timed {
+                let submit = epoch(fields.next()?);
+                let start = epoch(fields.next()?);
+                (submit, if state == "PENDING" { 0 } else { start })
+            } else {
+                (0, 0)
             };
             let name = fields.next()?;
             // QoS user limits span accounts and jobs outside the configured name prefix.
@@ -137,6 +179,8 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) 
                 time: time.into(),
                 node: node.into(),
                 name: name.into(),
+                submitted,
+                started,
                 ..Default::default()
             })
         })
@@ -159,12 +203,42 @@ impl Job {
     }
 }
 
+fn epoch(value: &str) -> i64 {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && time::OffsetDateTime::from_unix_timestamp(*n).is_ok())
+        .unwrap_or_default()
+}
+
+/// Format an epoch using the login node's reported UTC offset.
+pub fn timestamp(epoch: i64, offset: time::UtcOffset) -> String {
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(epoch) else {
+        return String::new();
+    };
+    let dt = dt.to_offset(offset);
+    format!(
+        "{}T{:02}:{:02}:{:02}",
+        dt.date(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+#[cfg(test)]
 pub fn history(output: &str, prefix: &str) -> Vec<Job> {
+    history_at(output, prefix, time::UtcOffset::UTC)
+}
+
+/// Parse accounting rows with the same job prefix as the queue. Preserve epoch values for
+/// ordering while formatting timestamps for display.
+pub fn history_at(output: &str, prefix: &str, offset: time::UtcOffset) -> Vec<Job> {
     let mut jobs: Vec<_> = output
         .lines()
         .filter_map(|line| {
             let mut fields = line.splitn(13, '|').map(str::trim);
-            let job = Job {
+            let mut job = Job {
                 id: fields.next()?.into(),
                 state: fields.next()?.split_whitespace().next()?.into(),
                 time: fields.next()?.into(),
@@ -181,7 +255,18 @@ pub fn history(output: &str, prefix: &str) -> Vec<Job> {
                     ..Details::default()
                 },
                 name: fields.next()?.into(),
+                ..Job::default()
             };
+            let convert = |s: &mut String| {
+                let t = epoch(s);
+                if t > 0 {
+                    *s = timestamp(t, offset);
+                }
+                t
+            };
+            job.submitted = convert(&mut job.details.submit);
+            job.started = convert(&mut job.details.start);
+            job.ended = convert(&mut job.end);
             (job.end.contains('T') && job.name.starts_with(prefix)).then_some(job)
         })
         .collect();

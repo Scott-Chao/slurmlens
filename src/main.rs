@@ -1,5 +1,7 @@
 //! Dashboard state, keyboard input and the terminal event loop.
 
+mod activity;
+mod activity_ui;
 mod config;
 mod gpu;
 mod refresh;
@@ -8,6 +10,7 @@ mod resources;
 mod slurm;
 mod theme;
 mod ui;
+mod visits;
 
 use config::Config;
 use ratatui::{
@@ -70,7 +73,7 @@ struct DetailView {
     page: u16,
 }
 
-/// Saved filter and selection for cancelling a local search.
+/// Saved Jobs context for cancelling a search or returning from an Activity event.
 struct Search {
     previous: String,
     selected: Option<String>,
@@ -86,6 +89,8 @@ struct App {
     jobs: Vec<Job>,
     history: Refresh,
     resources: resources::Resources,
+    activity: activity::Activity,
+    inspection: Option<Search>,
     /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
     paths: HashMap<(String, bool), String>,
     table: TableState,
@@ -209,13 +214,143 @@ impl App {
         }
     }
 
-    fn start_search(&mut self) {
-        self.search = Some(Search {
+    /// Capture the job ID rather than a row index because refreshes can reorder jobs.
+    fn position(&self) -> Search {
+        Search {
             previous: self.filter.clone(),
             selected: self.selected().map(|job| job.id.clone()),
             offset: self.table.offset(),
             stderr: self.stderr,
-        });
+        }
+    }
+
+    fn start_search(&mut self) {
+        self.search = Some(self.position());
+    }
+
+    /// Apply navigation side effects in one place, including restoring the Jobs selection and
+    /// starting or stopping node queries.
+    fn change_tab(&mut self, step: isize) {
+        let current = if self.activity.visible {
+            0
+        } else if self.resources.visible {
+            2
+        } else {
+            1
+        };
+        let next = (current + step).rem_euclid(3);
+        if next == 0
+            && let Some(position) = self.inspection.take()
+        {
+            self.details = None;
+            self.reader = None;
+            self.restore_position(position);
+        }
+        if self.resources.visible != (next == 2) {
+            self.resources.toggle();
+        }
+        self.activity.visible = next == 0;
+    }
+
+    /// Temporarily clear the Jobs filter to reveal the selected event's job. Missing accounting
+    /// rows can still be inspected by ID.
+    fn inspect_event(&mut self, details: bool) {
+        let Some(event) = self.activity.selected() else {
+            return;
+        };
+        let id = event.id.clone();
+        let waiting = event.state == "ACCOUNTING";
+        if !waiting && !self.live.iter().chain(&self.recent).any(|j| j.id == id) {
+            return;
+        }
+        if self.inspection.is_none() {
+            self.inspection = Some(self.position());
+        }
+        self.reader = None;
+        self.details = None;
+        self.filter.clear();
+        self.merge();
+        if waiting && !self.jobs.iter().any(|job| job.id == id) {
+            self.jobs.push(Job {
+                id: id.clone(),
+                state: "ACCOUNTING".into(),
+                ..Default::default()
+            });
+        }
+        if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
+            self.table.select(Some(index));
+            self.stderr = self.jobs[index].failed();
+            self.schedule_preview();
+            if details {
+                self.open_details();
+            }
+            self.change_tab(1);
+        }
+    }
+
+    /// Filter events and jump to the selected job. Reset requires two fresh snapshots.
+    fn activity_key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        match key {
+            Left | Right | Char('h' | 'l') | Esc => {
+                if key == Esc {
+                    self.activity.filter = None;
+                    self.activity.table.select(None);
+                } else {
+                    self.activity.cycle(if matches!(key, Left | Char('h')) {
+                        -1
+                    } else {
+                        1
+                    });
+                }
+                self.activity.rebuild(&self.live, &self.recent);
+            }
+            Enter | Char('d') => self.inspect_event(key == Char('d')),
+            Char('r') => self.refresh(),
+            Char('C') if self.activity.baseline.is_some() && !self.activity.reset => {
+                self.activity.reset = true;
+                self.queue.cancel();
+                self.history.cancel();
+                self.queue.request(Duration::ZERO);
+                self.history.request(Duration::ZERO);
+            }
+            _ => {
+                let Some(index) = self.activity.table.selected() else {
+                    return;
+                };
+                let last = self.activity.events.len() - 1;
+                let next = match key {
+                    Up | Char('k') => index.saturating_sub(1),
+                    Down | Char('j') => (index + 1).min(last),
+                    PageDown => (index + 10).min(last),
+                    PageUp => index.saturating_sub(10),
+                    Home => 0,
+                    End | Char('G') => last,
+                    _ => return,
+                };
+                self.activity.table.select(Some(next));
+            }
+        }
+    }
+
+    /// Reapply the saved filter to current snapshots and restore the job and stream if still
+    /// present.
+    fn restore_position(&mut self, search: Search) {
+        self.filter = search.previous;
+        self.merge();
+        if let Some(id) = search.selected
+            && let Some(index) = self.jobs.iter().position(|job| job.id == id)
+        {
+            *self.table.offset_mut() = search.offset;
+            if self.table.selected() != Some(index) || self.stderr != search.stderr {
+                if self.details.is_some() {
+                    self.open_details();
+                }
+                self.table.select(Some(index));
+                self.stderr = search.stderr;
+                self.schedule_preview();
+            }
+        }
     }
 
     /// Apply search edits locally. Escape restores the previous context and Enter keeps the
@@ -232,21 +367,7 @@ impl App {
             }
             KeyCode::Esc => {
                 let search = self.search.take().unwrap();
-                self.filter = search.previous;
-                self.merge();
-                if let Some(id) = search.selected
-                    && let Some(index) = self.jobs.iter().position(|job| job.id == id)
-                {
-                    *self.table.offset_mut() = search.offset;
-                    if self.table.selected() != Some(index) || self.stderr != search.stderr {
-                        if self.details.is_some() {
-                            self.open_details();
-                        }
-                        self.table.select(Some(index));
-                        self.stderr = search.stderr;
-                        self.schedule_preview();
-                    }
-                }
+                self.restore_position(search);
                 return;
             }
             _ => return,
@@ -298,13 +419,22 @@ impl App {
     /// redraw.
     fn tick(&mut self, connection: &Connection, config: &Config) -> bool {
         let mut changed = false;
+        let mut snapshot = false;
         if let Some(result) = self
             .queue
             .poll(config.refresh_interval, || connection.start(slurm::QUEUE))
         {
             if let Ok(output) = result {
-                (self.live, self.resources.usage) = slurm::queue(&output, &config.job_prefix);
-                self.merge();
+                if let Some((at, body)) = output.split_once('\n').and_then(|(stamp, body)| {
+                    Some((stamp.parse::<i64>().ok().filter(|v| *v > 0)?, body))
+                }) {
+                    self.activity.queue_at = at;
+                    (self.live, self.resources.usage) = slurm::queue(body, &config.job_prefix);
+                    self.merge();
+                    snapshot = true;
+                } else {
+                    self.queue.error = "Invalid queue timestamp".into();
+                }
             }
             if self.history.updated.is_empty() && self.history.error.is_empty() {
                 self.history.request(Duration::ZERO);
@@ -312,13 +442,33 @@ impl App {
             changed = true;
         }
         if let Some(result) = self.history.poll(config.history_refresh_interval, || {
-            connection.start(slurm::HISTORY)
+            if self.activity.scope.cluster.is_empty() {
+                connection.start(&format!("{}{}", slurm::IDENTITY, slurm::HISTORY))
+            } else {
+                connection.start(slurm::HISTORY)
+            }
         }) {
             if let Ok(output) = result {
-                self.recent = slurm::history(&output, &config.job_prefix);
-                self.merge();
+                if let Some((body, offset)) = self.activity.history_header(&output) {
+                    self.recent = slurm::history_at(body, &config.job_prefix, offset);
+                    self.merge();
+                    snapshot = true;
+                } else {
+                    self.history.error = "Invalid accounting timestamp".into();
+                }
             }
             changed = true;
+        }
+        // A manual reset needs both fresh results, even if an earlier refresh failed.
+        let waiting_for_pair =
+            self.activity.reset && (self.history.pending() || self.queue.pending());
+        if changed && !waiting_for_pair {
+            if !self.queue.error.is_empty() || !self.history.error.is_empty() {
+                self.activity.reset = false;
+            } else if snapshot {
+                self.activity
+                    .update(&self.live, &self.recent, visits::directory().as_deref());
+            }
         }
         let resources = &mut self.resources;
         if let Some(result) = resources
@@ -343,7 +493,10 @@ impl App {
             }
             changed = true;
         }
-        if let Some(job) = self.selected() {
+        if !self.activity.visible
+            && !self.resources.visible
+            && let Some(job) = self.selected()
+        {
             let key = (job.id.clone(), self.stderr);
             let historical = !job.end.is_empty();
             let interval = if !historical {
@@ -411,6 +564,9 @@ impl App {
 fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
     let connection = Connection::new(&config.host)?;
     let mut app = App::default();
+    app.activity.scope.host = config.host.clone();
+    app.activity.scope.job_prefix = config.job_prefix.clone();
+    app.activity.visible = !config.show_gpu;
     if config.show_gpu {
         app.resources.toggle();
     }
@@ -423,8 +579,13 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
         let wait = [
             app.queue.wait(),
             app.history.wait(),
-            app.log.wait(),
-            app.details.as_ref().and_then(|view| view.refresh.wait()),
+            (!app.activity.visible && !app.resources.visible)
+                .then(|| app.log.wait())
+                .flatten(),
+            app.details
+                .as_ref()
+                .filter(|_| !app.activity.visible && !app.resources.visible)
+                .and_then(|view| view.refresh.wait()),
             app.resources.lookup.wait(),
             app.resources.nodes.refresh.wait(),
         ]
@@ -446,7 +607,11 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
             }
             match key.code {
                 code if app.search.is_some() => app.edit_filter(code),
-                KeyCode::Tab | KeyCode::BackTab => app.resources.toggle(),
+                KeyCode::Tab => app.change_tab(1),
+                KeyCode::BackTab => app.change_tab(-1),
+                KeyCode::Char('q') if app.activity.visible => break,
+                KeyCode::Char('g') if app.activity.visible => app.change_tab(-1),
+                code if app.activity.visible => app.activity_key(code),
                 KeyCode::Char('g') if app.reader.is_none() || app.resources.visible => {
                     app.resources.toggle()
                 }
@@ -478,6 +643,9 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
                 KeyCode::Esc | KeyCode::Char('q') if app.reader.is_some() => {
                     app.reader = None;
                     app.merge();
+                }
+                KeyCode::Esc if app.inspection.is_some() => {
+                    app.change_tab(-1);
                 }
                 KeyCode::Char('q') => break,
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {

@@ -431,7 +431,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, res: &mut Resources, qu
     }
     let mut help = Line::default();
     for (key, label) in [
-        ("Tab", "Jobs"),
+        ("Esc", "Jobs"),
         ("↑↓", "scroll"),
         ("r", "refresh"),
         ("q", "quit"),
