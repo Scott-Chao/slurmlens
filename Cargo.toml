@@ -5,3 +5,5 @@ edition = "2024"
 
 [dependencies]
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }

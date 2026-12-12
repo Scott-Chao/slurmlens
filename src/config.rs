@@ -1,0 +1,46 @@
+//! Resolve local settings before opening the terminal or starting remote commands.
+
+use std::{env, fs, io, path::PathBuf};
+
+/// Connection settings and optional job name filter for this session.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub host: String,
+    /// Restrict the job list to names with this prefix.
+    pub job_prefix: String,
+}
+
+/// Read the optional XDG configuration file, then apply environment overrides. Reject unknown
+/// keys so spelling errors cannot silently change refresh behavior.
+pub fn load() -> Result<Config, String> {
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(".config")));
+    let mut config = Config::default();
+    if let Some(dir) = dir {
+        let path = dir.join("slurmlens/config.toml");
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    config.host = env::var("SLURM_HOST").unwrap_or(config.host);
+    config.job_prefix = env::var("SLURM_JOB_PREFIX").unwrap_or(config.job_prefix);
+    if config.host.trim().is_empty() {
+        return Err("set host in slurmlens/config.toml or export SLURM_HOST".into());
+    }
+    Ok(config)
+}
+
+#[test]
+fn prefix_is_optional_but_typos_are_rejected() {
+    let config: Config = toml::from_str("host = 'lab'").unwrap();
+    assert_eq!(config.host, "lab");
+    assert!(config.job_prefix.is_empty());
+    assert!(toml::from_str::<Config>("job_prefx = 'test-'").is_err());
+}

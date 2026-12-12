@@ -1,5 +1,6 @@
 //! Dashboard state, keyboard input and the terminal event loop.
 
+mod config;
 mod slurm;
 mod ui;
 
@@ -10,7 +11,7 @@ use ratatui::{
 };
 use slurm::{Job, Query};
 use std::{
-    env, io,
+    io,
     time::{Duration, Instant},
 };
 
@@ -142,12 +143,11 @@ fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<(
 }
 
 fn main() -> io::Result<()> {
-    let host = env::var("SLURM_HOST").unwrap_or_default();
-    if host.is_empty() {
-        return Err(io::Error::other("Set SLURM_HOST to your SSH alias"));
-    }
-    let prefix = env::var("SLURM_JOB_PREFIX").unwrap_or_default();
-    ratatui::run(|terminal| run(terminal, &host, &prefix))
+    let config = config::load().unwrap_or_else(|error| {
+        eprintln!("slurmlens: {error}");
+        std::process::exit(1);
+    });
+    ratatui::run(|terminal| run(terminal, &config.host, &config.job_prefix))
 }
 
 #[test]
