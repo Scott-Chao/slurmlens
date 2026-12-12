@@ -1,6 +1,6 @@
 # SlurmLens
 
-Browse active Slurm jobs and preview their logs over SSH.
+Browse active Slurm jobs and the last 24 hours of history and preview their logs over SSH.
 
 Create `~/.config/slurmlens/config.toml`. If `XDG_CONFIG_HOME` is an absolute path,
 use `$XDG_CONFIG_HOME/slurmlens/config.toml` instead.
@@ -10,13 +10,14 @@ host = "lab"          # SSH alias with non-interactive login
 job_prefix = "test-"  # Optional job name filter
 refresh_interval = 15     # Queue refresh in seconds
 log_refresh_interval = 5  # Selected log refresh in seconds
+history_refresh_interval = 120  # Accounting refresh in seconds
 ```
 
 `SLURM_HOST` and `SLURM_JOB_PREFIX` override the corresponding settings.
-An empty prefix shows all active jobs for the remote account.
+An empty prefix shows all jobs in this window for the remote account.
 You can skip the file if you set `SLURM_HOST`.
 
-The intervals above are the defaults. Set either to `0` to disable that timer.
+The intervals above are the defaults. Set an interval to `0` to disable that timer.
 The first load, selecting a job and manual refresh still work. Each timer
 starts after its query finishes. On failure, the last successful snapshot
 and its local time stay visible. Retries back off to 2×, 4× and 8× the interval.
@@ -30,3 +31,8 @@ Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
 PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
 arrive. Press g to jump to the top, G to resume at the latest output, and
 Esc or q to return to the same row.
+
+Active jobs appear first. History loads separately and is sorted by end time.
+ACCOUNTING means the selected job left the queue before its final state arrived.
+Failed jobs open stderr by default. SlurmLens remembers resolved paths during
+the session. Older jobs may have no log path available from the controller.

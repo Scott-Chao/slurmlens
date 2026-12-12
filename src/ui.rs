@@ -22,6 +22,10 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         format!("Error · {}", app.queue.error)
     } else if app.queue.updated.is_empty() {
         "Refreshing…".into()
+    } else if !app.history.error.is_empty() {
+        format!("History unavailable · {}", app.history.error)
+    } else if app.jobs.is_empty() && app.history.updated.is_empty() {
+        "Loading history…".into()
     } else if app.jobs.is_empty() {
         "No matching jobs".into()
     } else {
@@ -50,7 +54,8 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         let rows = app.jobs.iter().map(|job| {
             let state = match job.state.as_str() {
                 "RUNNING" => job.state.as_str().green(),
-                "PENDING" => job.state.as_str().yellow(),
+                _ if job.failed() => job.state.as_str().red(),
+                "PENDING" | "ACCOUNTING" => job.state.as_str().yellow(),
                 _ => job.state.as_str().cyan(),
             };
             Row::new(
@@ -79,6 +84,21 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         frame.render_stateful_widget(table, area, &mut app.table);
     }
     if let Some(job) = app.selected() {
+        let preview = if !job.end.is_empty() || job.state == "ACCOUNTING" {
+            let [info, body] = Layout::vertical([Length(1), Fill(1)]).areas(preview);
+            let detail = if job.end.is_empty() {
+                " Waiting for accounting".into()
+            } else {
+                format!(
+                    " {} · exit {} · ended {} · {}",
+                    job.state, job.exit, job.end, job.workdir
+                )
+            };
+            frame.render_widget(Line::from(detail), info);
+            body
+        } else {
+            preview
+        };
         let stream = if job.state == "PENDING" {
             "pending"
         } else if app.stderr {

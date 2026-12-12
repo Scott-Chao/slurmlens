@@ -12,6 +12,7 @@ pub struct Config {
     pub job_prefix: String,
     pub refresh_interval: u32,
     pub log_refresh_interval: u32,
+    pub history_refresh_interval: u32,
 }
 
 impl Default for Config {
@@ -21,6 +22,7 @@ impl Default for Config {
             job_prefix: String::new(),
             refresh_interval: 15,
             log_refresh_interval: 5,
+            history_refresh_interval: 120,
         }
     }
 }

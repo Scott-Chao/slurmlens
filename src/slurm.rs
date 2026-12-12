@@ -15,7 +15,13 @@ pub const QUEUE: &str = "squeue --me --array --noheader \
     --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT \
     --Format='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,Name:0'";
 
-/// One live queue row, identified by its full Slurm job ID.
+/// Fetch job allocations over the last day without individual job steps.
+pub const HISTORY: &str = "SLURM_TIME_FORMAT=standard sacct --allocations --noheader --parsable2 \
+    --starttime now-1days --format=JobID,State,Elapsed,NodeList,End,ExitCode,WorkDir,JobName";
+
+/// One queue or accounting row. Keep the full Slurm ID, including array indices, when matching
+/// snapshots and retrieving logs.
+#[derive(Clone, Default)]
 pub struct Job {
     pub id: String,
     pub state: String,
@@ -23,6 +29,10 @@ pub struct Job {
     /// Node list for running jobs or the scheduler's reason for a pending job.
     pub node: String,
     pub name: String,
+    /// An empty end time distinguishes live and unresolved jobs from accounting results.
+    pub end: String,
+    pub exit: String,
+    pub workdir: String,
 }
 
 pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
@@ -36,14 +46,52 @@ pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
                 time: fields.next()?.into(),
                 node: fields.next()?.into(),
                 name: fields.next()?.into(),
+                ..Job::default()
             };
             job.name.starts_with(prefix).then_some(job)
         })
         .collect()
 }
 
-/// Resolve the selected stream through the controller and read its tail.
-pub fn log_command(id: &str, stderr: bool) -> io::Result<String> {
+impl Job {
+    /// Classify terminal states consistently for Activity failures and default log selection.
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "NODE_FAIL" | "BOOT_FAIL" | "PREEMPTED"
+        )
+    }
+}
+
+pub fn history(output: &str, prefix: &str) -> Vec<Job> {
+    let mut jobs: Vec<_> = output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(8, '|').map(str::trim);
+            let job = Job {
+                id: fields.next()?.into(),
+                state: fields.next()?.split_whitespace().next()?.into(),
+                time: fields.next()?.into(),
+                node: fields.next()?.into(),
+                end: fields.next()?.into(),
+                exit: fields.next()?.into(),
+                workdir: fields.next()?.into(),
+                name: fields.next()?.into(),
+            };
+            (job.end.contains('T') && job.name.starts_with(prefix)).then_some(job)
+        })
+        .collect();
+    jobs.sort_by(|a, b| b.end.cmp(&a.end));
+    jobs
+}
+
+/// Read up to 64 KiB from the chosen stream. The first query returns a path header and log
+/// bytes together so later reads can bypass the controller.
+pub fn log_command(id: &str, stderr: bool, cached: Option<&String>) -> io::Result<String> {
+    if let Some(path) = cached {
+        let quoted = path.replace('\'', "'\\''");
+        return Ok(format!("tail -c 65536 -- '{quoted}'"));
+    }
     if id.is_empty()
         || !id
             .bytes()
@@ -58,6 +106,7 @@ logfile=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*{field}=//p')
 case "$logfile" in
     ''|none|'(null)') echo '{field} path unavailable' >&2; exit 1 ;;
 esac
+printf 'path=%s\n' "$logfile"
 tail -c 65536 -- "$logfile""#
     ))
 }
@@ -197,6 +246,21 @@ fn filter_jobs_and_keep_array_ids() {
 
 #[test]
 fn only_job_ids_enter_the_remote_command() {
-    assert!(log_command("8_2", true).unwrap().contains("StdErr="));
-    assert!(log_command("1; echo unexpected", false).is_err());
+    assert!(log_command("8_2", true, None).unwrap().contains("StdErr="));
+    assert!(log_command("1; echo unexpected", false, None).is_err());
+}
+
+#[test]
+fn history_uses_end_time_and_keeps_array_tasks() {
+    let jobs = history(
+        "1|RUNNING|0|n|Unknown|0:0|/tmp|test
+2|CANCELLED by 1|1|n|2026-12-11T12:00:00|0:0|/tmp|test
+3_4|FAILED|2|n|2026-12-11T14:00:00|1:0|/work dir|test-a
+4|FAILED|2|n|2026-12-11T14:00:00|1:0|/tmp|other",
+        "test",
+    );
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].id, "3_4");
+    assert!(jobs[0].failed());
+    assert_eq!(jobs[1].state, "CANCELLED");
 }

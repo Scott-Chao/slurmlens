@@ -13,7 +13,11 @@ use ratatui::{
 };
 use refresh::Refresh;
 use slurm::{Connection, Job};
-use std::{io, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::Duration,
+};
 
 /// Expanded log viewport. Scrolling away from the end freezes the displayed snapshot while
 /// newer output continues to arrive.
@@ -54,7 +58,12 @@ impl Reader {
 /// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
 #[derive(Default)]
 struct App {
+    live: Vec<Job>,
+    recent: Vec<Job>,
     jobs: Vec<Job>,
+    history: Refresh,
+    /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
+    paths: HashMap<(String, bool), String>,
     table: TableState,
     queue: Refresh,
     stderr: bool,
@@ -69,6 +78,28 @@ impl App {
         self.jobs.get(self.table.selected()?)
     }
 
+    /// Prefer live jobs by full JobID. A job can leave squeue before sacct sees
+    /// it, so retain the selected row until accounting supplies its final state.
+    fn merge(&mut self) {
+        let mut jobs = self.live.clone();
+        let mut seen: HashSet<_> = self.live.iter().map(|job| job.id.as_str()).collect();
+        jobs.extend(
+            self.recent
+                .iter()
+                .filter(|job| seen.insert(&job.id))
+                .cloned(),
+        );
+        if let Some(old) = self.selected()
+            && old.end.is_empty()
+            && !seen.contains(old.id.as_str())
+        {
+            let mut waiting = old.clone();
+            waiting.state = "ACCOUNTING".into();
+            jobs.insert(self.live.len(), waiting);
+        }
+        self.replace(jobs);
+    }
+
     /// Preserve selection by full job ID when the queue changes order.
     fn replace(&mut self, jobs: Vec<Job>) {
         let old = self.selected();
@@ -76,12 +107,20 @@ impl App {
         let keep_log = old
             .zip(index)
             .is_some_and(|(old, i)| old.state != "PENDING" && jobs[i].state != "PENDING");
-        self.stderr &= keep_log;
-        self.table
-            .select((!jobs.is_empty()).then_some(index.unwrap_or(0)));
+        let finished = old
+            .zip(index)
+            .is_some_and(|(old, i)| old.end.is_empty() && !jobs[i].end.is_empty());
+        let next = index.unwrap_or(0);
+        let failed = jobs.get(next).is_some_and(Job::failed);
+        // A newly failed job defaults to stderr unless the user is reading a frozen log.
+        let switch = finished && failed && !self.stderr && self.reader.is_none();
+        self.table.select((!jobs.is_empty()).then_some(next));
         self.jobs = jobs;
-        if !keep_log {
+        if !keep_log || switch {
+            self.stderr = failed;
             self.schedule_preview();
+        } else if finished {
+            self.log.request(Duration::ZERO);
         }
     }
 
@@ -111,15 +150,19 @@ impl App {
             let next = index.saturating_add_signed(delta).min(self.jobs.len() - 1);
             if next != index {
                 self.table.select(Some(next));
-                self.stderr = false;
+                self.stderr = self.jobs[next].failed();
                 self.schedule_preview();
             }
         }
     }
 
-    /// Schedule fresh data for the current view.
+    /// Request immediate updates for applicable sources. On startup the first queue result
+    /// triggers history loading.
     fn refresh(&mut self) {
         self.queue.request(Duration::ZERO);
+        if !self.queue.updated.is_empty() || !self.queue.error.is_empty() {
+            self.history.request(Duration::ZERO);
+        }
         if self.selected().is_some_and(|job| job.state != "PENDING") {
             self.log.request(Duration::ZERO);
         }
@@ -134,25 +177,66 @@ impl App {
             .poll(config.refresh_interval, || connection.start(slurm::QUEUE))
         {
             if let Ok(output) = result {
-                self.replace(slurm::jobs(&output, &config.job_prefix));
+                self.live = slurm::jobs(&output, &config.job_prefix);
+                self.merge();
+            }
+            if self.history.updated.is_empty() && self.history.error.is_empty() {
+                self.history.request(Duration::ZERO);
             }
             changed = true;
         }
-        if let Some(index) = self.table.selected()
-            && let Some(result) = self.log.poll(config.log_refresh_interval, || {
-                let command = slurm::log_command(&self.jobs[index].id, self.stderr)?;
-                connection.start(&command)
-            })
-        {
-            match result {
-                Ok(text) if text.is_empty() => {
-                    self.preview = "Empty log · e switches stream".into()
-                }
-                Ok(text) => self.preview = text,
-                Err(_) if self.log.updated.is_empty() => self.preview.clear(),
-                Err(_) => {}
+        if let Some(result) = self.history.poll(config.history_refresh_interval, || {
+            connection.start(slurm::HISTORY)
+        }) {
+            if let Ok(output) = result {
+                self.recent = slurm::history(&output, &config.job_prefix);
+                self.merge();
             }
             changed = true;
+        }
+        if let Some(job) = self.selected() {
+            let key = (job.id.clone(), self.stderr);
+            let historical = !job.end.is_empty();
+            let interval = if !historical {
+                config.log_refresh_interval
+            } else {
+                0
+            };
+            let cached = self.paths.get(&key);
+            if let Some(result) = self.log.poll(interval, || {
+                let command = slurm::log_command(&key.0, key.1, cached)?;
+                connection.start(&command)
+            }) {
+                match result {
+                    Ok(mut text) => {
+                        // Only the initial path lookup prepends metadata. A cached log
+                        // can legitimately start with a line that looks like a path.
+                        if cached.is_none()
+                            && let Some((path, body)) = text.split_once('\n')
+                            && let Some(path) = path.strip_prefix("path=")
+                        {
+                            self.paths.insert(key, path.to_owned());
+                            text = body.to_owned();
+                        }
+                        self.preview = if text.is_empty() {
+                            "Empty log · e switches stream".into()
+                        } else {
+                            text
+                        };
+                    }
+                    Err(_) if self.log.updated.is_empty() => {
+                        self.preview = if historical
+                            && self.log.error.to_lowercase().contains("invalid job")
+                        {
+                            "Log path unavailable · job no longer in the controller".into()
+                        } else {
+                            self.log.error.clone()
+                        };
+                    }
+                    Err(_) => {}
+                }
+                changed = true;
+            }
         }
         changed
     }
@@ -169,7 +253,10 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
         if app.tick(&connection, config) || redraw {
             terminal.draw(|frame| ui::draw(frame, &config.host, &mut app))?;
         }
-        let wait = app.queue.wait().into_iter().chain(app.log.wait()).min();
+        let wait = [app.queue.wait(), app.history.wait(), app.log.wait()]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some(wait) = wait
             && !event::poll(wait)?
         {
@@ -263,4 +350,24 @@ fn scroll_freezes_the_snapshot_until_end() {
     assert_eq!(reader.paused.as_ref().unwrap().0, 0);
     reader.scroll(KeyCode::Char('G'), "new");
     assert!(reader.paused.is_none());
+}
+
+#[test]
+fn live_then_accounting_then_failed_history() {
+    let mut app = App {
+        live: slurm::jobs("4|RUNNING|1|n|test", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.live.clear();
+    app.merge();
+    assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
+    app.recent = slurm::history("4|FAILED|1|n|2026-12-12T01:00:00|1:0|/dir|test", "");
+    app.merge();
+    assert!(app.stderr);
+    assert_eq!(app.selected().unwrap().exit, "1:0");
+    app.live = slurm::jobs("4|RUNNING|1|n|test", "");
+    app.merge();
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.selected().unwrap().state, "RUNNING");
 }
