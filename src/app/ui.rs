@@ -440,6 +440,9 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         " · Pretty".fg(MUTED)
     });
+    if app.reader.as_ref().is_some_and(|r| r.view.no_wrap) {
+        right.push_span(" · No wrap".fg(MUTED));
+    }
     if paused {
         right.push_span(" PAUSED ".fg(AMBER).bold());
     } else if !app.log.updated.is_empty() && area.width >= 55 {
@@ -500,31 +503,31 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         body = rest;
     }
     if let Some(reader) = &mut app.reader {
-        let text = reader
-            .paused
-            .as_ref()
-            .map_or(&app.preview, |(_, text)| text);
-        let paragraph = Paragraph::new(app.log_view.lines(text, app.raw_log).to_vec())
-            .wrap(Wrap { trim: false });
-        reader.page = body.height as usize;
-        reader.bottom = paragraph.line_count(body.width).saturating_sub(reader.page);
-        let top = reader
-            .paused
-            .as_ref()
-            .map_or(reader.bottom, |(offset, _)| (*offset).min(reader.bottom));
-        frame.render_widget(
-            paragraph.scroll((top.min(u16::MAX as usize) as u16, 0)),
-            body,
-        );
+        reader.draw(frame, body, &mut app.log_view, &app.preview, app.raw_log);
     } else {
-        let lines = app.log_view.lines(&app.preview, app.raw_log);
-        let lines = lines[lines.len().saturating_sub(body.height as usize)..].to_vec();
-        frame.render_widget(Paragraph::new(lines), body);
+        let lines = &app.log_view.prepare(&app.preview, app.raw_log).lines;
+        let lines = &lines[lines.len().saturating_sub(body.height.min(80) as usize)..];
+        for (line, row) in lines.iter().zip(body.rows()) {
+            let clipped = line.width() > usize::from(row.width);
+            let width = row.width.saturating_sub(u16::from(clipped));
+            frame.buffer_mut().set_line(row.x, row.y, line, width);
+            if clipped && row.width > 0 {
+                frame
+                    .buffer_mut()
+                    .set_string(row.x + width, row.y, "…", MUTED);
+            }
+        }
     }
 }
 
 /// Prioritize shortcuts for the focused panel and fit hints to the available columns.
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    if app.details.is_none()
+        && let Some(find) = app.reader.as_ref().and_then(|r| r.view.find.as_ref())
+    {
+        frame.render_widget(find.prompt(), area);
+        return;
+    }
     if app.search.is_some() {
         let input = format!(" /{}▏  Enter apply   Esc cancel", app.filter);
         frame.render_widget(Line::from(input).fg(AMBER), area);
@@ -550,6 +553,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.reader.is_some() {
         &[
             ("↑↓", "scroll"),
+            ("/", "find"),
+            ("w", "wrap"),
+            ("←→", "pan"),
             ("g/G", "ends"),
             ("Esc", "back"),
             ("d", "details"),
@@ -593,7 +599,8 @@ fn log_styling_preserves_text() {
     ] {
         assert_eq!(
             crate::log::LogView::default()
-                .lines(text, false)
+                .prepare(text, false)
+                .lines
                 .first()
                 .map(ToString::to_string)
                 .unwrap_or_default(),

@@ -29,6 +29,13 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return ControlFlow::Break(());
         }
+        if self.tab == Tab::Jobs
+            && self.details.is_none()
+            && let Some(reader) = &mut self.reader
+            && reader.read_key(key.code, &self.preview)
+        {
+            return ControlFlow::Continue(());
+        }
         match key.code {
             code if self.search.is_some() => self.edit_filter(code),
             KeyCode::Tab => self.show_tab(self.tab.next()),

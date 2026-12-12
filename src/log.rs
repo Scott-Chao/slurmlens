@@ -15,18 +15,20 @@ use std::sync::LazyLock;
 pub struct LogView {
     source: String,
     raw: bool,
-    lines: Vec<Line<'static>>,
+    pub revision: usize,
+    pub lines: Vec<Line<'static>>,
 }
 
 impl LogView {
-    pub fn lines(&mut self, source: &str, raw: bool) -> &[Line<'static>] {
+    pub fn prepare(&mut self, source: &str, raw: bool) -> &Self {
         if self.raw != raw || self.source != source {
+            self.revision += 1;
             self.lines = render(source, raw);
             self.source.clear();
             self.source.push_str(source);
             self.raw = raw;
         }
-        &self.lines
+        self
     }
 }
 

@@ -4,6 +4,7 @@ mod activity_ui;
 mod demo;
 mod input;
 mod polling;
+mod reader;
 mod resource_ui;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,7 @@ const PREVIEW_DELAY: Duration = Duration::from_millis(250);
 /// newer output continues to arrive.
 #[derive(Default)]
 struct Reader {
+    view: reader::Viewport,
     page: usize,
     bottom: usize,
     // Keep the actual snapshot while reading, even if the remote tail rotates.
@@ -60,7 +62,7 @@ impl Reader {
             KeyCode::End | KeyCode::Char('G') => self.bottom,
             _ => return,
         };
-        if top >= self.bottom {
+        if top >= self.bottom && self.view.find.is_none() {
             self.paused = None;
         } else {
             self.paused
@@ -234,7 +236,7 @@ impl App {
             self.reader = None;
             self.details = None;
         } else if let Some(reader) = &mut self.reader {
-            reader.paused = None;
+            *reader = Reader::default();
         }
         self.preview = match self.selected() {
             None => String::new(),

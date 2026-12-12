@@ -114,6 +114,15 @@ Press d to switch the Logs panel to job details. Use ↑/↓ in the list to
 compare jobs and PageUp/PageDown to scroll details. Press d or Esc to return
 to logs. In the expanded reader, d preserves your reading position.
 
+In the expanded reader, press `w` to toggle wrapping. With wrapping off, use
+←/→ to pan horizontally. A clipped preview ends with an ellipsis.
+
+Press `/` in the reader to freeze the displayed snapshot and search its visible
+text, including lines outside the viewport. Matching is literal and case-sensitive.
+Press Enter to finish typing, then `n` or `N` to cycle through matches. Esc closes
+search and keeps the reading position. Press `G` to resume following the latest
+snapshot. Search never downloads older output.
+
 Details show requested GPUs, CPUs and memory for pending jobs and allocated
 resources for running and historical jobs. A dash means the value is unknown.
 The panel also shows the partition, timing, working directory and available

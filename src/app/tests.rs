@@ -43,7 +43,7 @@ fn scroll_freezes_the_snapshot_until_end() {
     let mut reader = Reader {
         page: 5,
         bottom: 9,
-        paused: None,
+        ..Default::default()
     };
     reader.scroll(KeyCode::PageUp, "original");
     reader.scroll(KeyCode::Up, "new");
