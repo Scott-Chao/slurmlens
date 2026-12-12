@@ -15,6 +15,42 @@ use refresh::Refresh;
 use slurm::{Connection, Job};
 use std::{io, time::Duration};
 
+/// Expanded log viewport. Scrolling away from the end freezes the displayed snapshot while
+/// newer output continues to arrive.
+#[derive(Default)]
+struct Reader {
+    page: usize,
+    bottom: usize,
+    // Keep the actual snapshot while reading, even if the remote tail rotates.
+    paused: Option<(usize, String)>,
+}
+
+impl Reader {
+    /// Move by lines or pages. Reaching the bottom resumes following the newest snapshot.
+    fn scroll(&mut self, key: KeyCode, latest: &str) {
+        let offset = self
+            .paused
+            .as_ref()
+            .map_or(self.bottom, |(top, _)| (*top).min(self.bottom));
+        let top = match key {
+            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => offset + 1,
+            KeyCode::PageUp => offset.saturating_sub(self.page),
+            KeyCode::PageDown => offset + self.page,
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => self.bottom,
+            _ => return,
+        };
+        if top >= self.bottom {
+            self.paused = None;
+        } else {
+            self.paused
+                .get_or_insert_with(|| (top, latest.to_owned()))
+                .0 = top;
+        }
+    }
+}
+
 /// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
 #[derive(Default)]
 struct App {
@@ -24,6 +60,7 @@ struct App {
     stderr: bool,
     preview: String,
     log: Refresh,
+    reader: Option<Reader>,
 }
 
 impl App {
@@ -53,6 +90,11 @@ impl App {
     fn schedule_preview(&mut self) {
         // Changing jobs or streams cancels the previous query and its timer.
         self.log = Refresh::default();
+        if self.selected().is_none() {
+            self.reader = None;
+        } else if let Some(reader) = &mut self.reader {
+            reader.paused = None;
+        }
         self.preview = match self.selected() {
             None => String::new(),
             Some(job) if job.state == "PENDING" => format!("Waiting · {}", job.node),
@@ -138,16 +180,23 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
         if let Event::Key(key) = event::read()?
             && key.kind != KeyEventKind::Release
         {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                break;
+            }
             match key.code {
+                KeyCode::Esc | KeyCode::Char('q') if app.reader.is_some() => app.reader = None,
                 KeyCode::Char('q') => break,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
-                KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 KeyCode::Char('r') => app.refresh(),
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {
                     app.stderr = key.code == KeyCode::Char('e') && !app.stderr;
                     app.schedule_preview();
                 }
+                code if app.reader.is_some() => {
+                    app.reader.as_mut().unwrap().scroll(code, &app.preview)
+                }
+                KeyCode::Enter if app.selected().is_some() => app.reader = Some(Reader::default()),
+                KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
+                KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
                 _ => {}
             }
         }
@@ -198,4 +247,20 @@ fn new_selection_clears_the_previous_log() {
     assert!(app.log.wait().is_none());
     app.replace(slurm::jobs("2|RUNNING|0|n|same", ""));
     assert!(app.log.wait().is_some());
+}
+
+#[test]
+fn scroll_freezes_the_snapshot_until_end() {
+    let mut reader = Reader {
+        page: 5,
+        bottom: 9,
+        paused: None,
+    };
+    reader.scroll(KeyCode::PageUp, "original");
+    reader.scroll(KeyCode::Up, "new");
+    assert_eq!(reader.paused, Some((3, "original".into())));
+    reader.scroll(KeyCode::Char('g'), "new");
+    assert_eq!(reader.paused.as_ref().unwrap().0, 0);
+    reader.scroll(KeyCode::Char('G'), "new");
+    assert!(reader.paused.is_none());
 }

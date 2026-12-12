@@ -25,3 +25,8 @@ SlurmLens reuses a private OpenSSH connection and closes it on exit.
 
 Run `cargo run`. Use ↑/↓ to select a job, `e` to switch between stdout and
 stderr, `r` to refresh, and `q` to quit.
+
+Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
+PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
+arrive. Press g to jump to the top, G to resume at the latest output, and
+Esc or q to return to the same row.
