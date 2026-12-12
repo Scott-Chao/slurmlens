@@ -55,6 +55,14 @@ impl Reader {
     }
 }
 
+/// Saved filter and selection for cancelling a local search.
+struct Search {
+    previous: String,
+    selected: Option<String>,
+    offset: usize,
+    stderr: bool,
+}
+
 /// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
 #[derive(Default)]
 struct App {
@@ -70,10 +78,12 @@ struct App {
     preview: String,
     log: Refresh,
     reader: Option<Reader>,
+    filter: String,
+    search: Option<Search>,
 }
 
 impl App {
-    /// Resolve the cursor against the current job list.
+    /// Resolve the current table row against the filtered job list.
     fn selected(&self) -> Option<&Job> {
         self.jobs.get(self.table.selected()?)
     }
@@ -90,12 +100,26 @@ impl App {
                 .cloned(),
         );
         if let Some(old) = self.selected()
-            && old.end.is_empty()
             && !seen.contains(old.id.as_str())
         {
-            let mut waiting = old.clone();
-            waiting.state = "ACCOUNTING".into();
-            jobs.insert(self.live.len(), waiting);
+            if old.end.is_empty() {
+                let mut waiting = old.clone();
+                waiting.state = "ACCOUNTING".into();
+                jobs.insert(self.live.len(), waiting);
+            } else if self.reader.is_some() {
+                jobs.push(old.clone());
+            }
+        }
+        let query = self.filter.trim().to_lowercase();
+        if !query.is_empty() {
+            // A state change must not replace the open log with another match.
+            let pinned = self.reader.as_ref().and(self.selected());
+            jobs.retain(|job| {
+                pinned.is_some_and(|old| old.id == job.id)
+                    || [&job.id, &job.name, &job.state, &job.node]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&query))
+            });
         }
         self.replace(jobs);
     }
@@ -154,6 +178,48 @@ impl App {
                 self.schedule_preview();
             }
         }
+    }
+
+    fn start_search(&mut self) {
+        self.search = Some(Search {
+            previous: self.filter.clone(),
+            selected: self.selected().map(|job| job.id.clone()),
+            offset: self.table.offset(),
+            stderr: self.stderr,
+        });
+    }
+
+    /// Apply search edits locally. Escape restores the previous context and Enter keeps the
+    /// current results.
+    fn edit_filter(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char(c) => self.filter.push(c),
+            KeyCode::Backspace => {
+                self.filter.pop();
+            }
+            KeyCode::Enter => {
+                self.search = None;
+                return;
+            }
+            KeyCode::Esc => {
+                let search = self.search.take().unwrap();
+                self.filter = search.previous;
+                self.merge();
+                if let Some(id) = search.selected
+                    && let Some(index) = self.jobs.iter().position(|job| job.id == id)
+                {
+                    *self.table.offset_mut() = search.offset;
+                    if self.table.selected() != Some(index) || self.stderr != search.stderr {
+                        self.table.select(Some(index));
+                        self.stderr = search.stderr;
+                        self.schedule_preview();
+                    }
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.merge();
     }
 
     /// Request immediate updates for applicable sources. On startup the first queue result
@@ -271,7 +337,11 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
                 break;
             }
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') if app.reader.is_some() => app.reader = None,
+                code if app.search.is_some() => app.edit_filter(code),
+                KeyCode::Esc | KeyCode::Char('q') if app.reader.is_some() => {
+                    app.reader = None;
+                    app.merge();
+                }
                 KeyCode::Char('q') => break,
                 KeyCode::Char('r') => app.refresh(),
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {
@@ -280,6 +350,11 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
                 }
                 code if app.reader.is_some() => {
                     app.reader.as_mut().unwrap().scroll(code, &app.preview)
+                }
+                KeyCode::Char('/') => app.start_search(),
+                KeyCode::Esc if !app.filter.is_empty() => {
+                    app.filter.clear();
+                    app.merge();
                 }
                 KeyCode::Enter if app.selected().is_some() => app.reader = Some(Reader::default()),
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
@@ -370,4 +445,52 @@ fn live_then_accounting_then_failed_history() {
     app.merge();
     assert_eq!(app.jobs.len(), 1);
     assert_eq!(app.selected().unwrap().state, "RUNNING");
+}
+
+#[test]
+fn filtering_is_local_and_cancel_restores_selection() {
+    let mut app = App {
+        live: slurm::jobs("1|RUNNING|1|n1|alpha\n2_1|PENDING|0|Priority|beta", ""),
+        ..App::default()
+    };
+    app.merge();
+    app.move_by(1);
+    app.start_search();
+    for c in "RUN".chars() {
+        app.edit_filter(KeyCode::Char(c));
+    }
+    assert_eq!(app.jobs.len(), 1);
+    app.edit_filter(KeyCode::Char('q'));
+    assert!(app.jobs.is_empty());
+    app.edit_filter(KeyCode::Esc);
+    assert_eq!(app.selected().unwrap().id, "2_1");
+    assert!(app.queue.wait().is_none());
+    for text in ["2_1", "BeTa", "priority"] {
+        app.filter = text.into();
+        app.merge();
+        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(app.selected().unwrap().id, "2_1");
+    }
+}
+
+#[test]
+fn open_log_survives_a_state_filter_change() {
+    let mut app = App {
+        live: slurm::jobs("1|RUNNING|0|n|same\n2|RUNNING|0|n|same", ""),
+        filter: "running".into(),
+        ..App::default()
+    };
+    app.merge();
+    app.reader = Some(Reader::default());
+    app.preview = "first".into();
+    app.live.remove(0);
+    app.merge();
+    assert_eq!(app.selected().unwrap().state, "ACCOUNTING");
+    app.recent = slurm::history("1|FAILED|1|n|2026-12-12T01:00:00|1:0|/dir|same", "");
+    app.merge();
+    assert_eq!(app.selected().unwrap().id, "1");
+    assert_eq!(app.preview, "first");
+    app.reader = None;
+    app.merge();
+    assert_eq!(app.selected().unwrap().id, "2");
 }

@@ -39,6 +39,12 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
             app.queue.updated.as_str().into(),
             "  ".into(),
             status.yellow(),
+            if app.filter.is_empty() {
+                String::new()
+            } else {
+                format!(" /{} · {} matches", app.filter, app.jobs.len())
+            }
+            .cyan(),
         ]),
         header,
     );
@@ -152,10 +158,15 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
             frame.render_widget(Paragraph::new(lines).block(block), preview);
         }
     }
+    if app.search.is_some() {
+        let input = format!(" /{}▏  Enter apply   Esc cancel", app.filter);
+        frame.render_widget(Line::from(input).yellow(), footer);
+        return;
+    }
     let help = if app.reader.is_some() {
         " ↑↓ scroll   PgUp/PgDn page   g/G top/end   e stream   Esc/q back"
     } else {
-        " ↑↓ select   Enter expand   e stdout/stderr   r refresh   q quit"
+        " ↑↓ select   / filter   Enter expand   e stdout/stderr   r refresh   q quit"
     };
     frame.render_widget(Line::from(help).cyan(), footer);
 }

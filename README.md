@@ -36,3 +36,7 @@ Active jobs appear first. History loads separately and is sorted by end time.
 ACCOUNTING means the selected job left the queue before its final state arrived.
 Failed jobs open stderr by default. SlurmLens remembers resolved paths during
 the session. Older jobs may have no log path available from the controller.
+
+Press / to filter locally by job ID, name, state or node. Matching ignores
+case. Enter applies the filter, Esc cancels editing, and Esc in the list
+clears the applied filter.
