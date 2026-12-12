@@ -15,15 +15,40 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     frame
         .buffer_mut()
         .set_style(area, Style::new().bg(BACKGROUND).fg(TEXT));
+    let [header, tabs, content, footer] =
+        Layout::vertical([Length(1), Length(1), Fill(1), Length(1)]).areas(area);
+    draw_header(frame, header, host, app);
+    let tab = |label: &'static str, active: bool| {
+        if active {
+            label.bg(SELECTED).fg(BLUE).bold()
+        } else {
+            label.fg(MUTED)
+        }
+    };
+    frame.render_widget(
+        Line::from(vec![
+            " ".into(),
+            tab(" Jobs ", !app.resources.visible),
+            "  ".into(),
+            tab(" Resources ", app.resources.visible),
+        ]),
+        tabs,
+    );
+    if app.resources.visible {
+        crate::resource_ui::draw(frame, content, footer, &mut app.resources, &app.queue);
+        return;
+    }
     let list = if app.reader.is_some() {
         0
     } else {
         let overhead = if area.height >= 18 { 3 } else { 2 };
-        (area.height.saturating_sub(2) / 2).min((app.jobs.len() as u16).saturating_add(overhead))
+        (content.height / 2).min(
+            u16::try_from(app.jobs.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(overhead),
+        )
     };
-    let [header, table, preview, footer] =
-        Layout::vertical([Length(1), Length(list), Fill(1), Length(1)]).areas(area);
-    draw_header(frame, header, host, app);
+    let [table, preview] = Layout::vertical([Length(list), Fill(1)]).areas(content);
     if list > 0 {
         draw_jobs(frame, table, app);
     }
@@ -47,6 +72,13 @@ fn panel(frame: &Frame, focused: bool) -> Block<'static> {
 /// Display the host and current refresh status.
 fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     let mut line = Line::from(vec![" SlurmLens  ".fg(TEXT).bold(), host.fg(MUTED)]);
+    if app.resources.visible {
+        if let Some(catalog) = &app.resources.catalog {
+            line.push_span(format!("  {} @ {}", catalog.user, catalog.cluster).fg(TEXT));
+        }
+        frame.render_widget(line, area);
+        return;
+    }
     let status = if !app.queue.error.is_empty() {
         format!("Queue {} · {}", app.queue.updated, app.queue.error)
     } else if !app.history.error.is_empty() {
@@ -514,6 +546,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("PgUp/Dn", "page"),
             ("Enter", "expand log"),
             ("r", "refresh"),
+            ("Tab", "resources"),
         ]
     } else if app.details.is_some() {
         &[
@@ -541,6 +574,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("q", "quit"),
             ("e", "stream"),
             ("r", "refresh"),
+            ("Tab", "resources"),
         ]
     };
     let mut help = Line::default();
@@ -564,6 +598,27 @@ fn log_styling_preserves_text() {
         "",
     ] {
         assert_eq!(log_line(text).to_string(), text);
+    }
+}
+
+#[test]
+fn dashboard_preserves_selection_and_status_colors() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::default();
+    app.replace(crate::slurm::jobs("12|RUNNING|18:00|node|probe", ""));
+    app.queue.updated = "12:00:00".into();
+    app.history.updated = "12:00:00".into();
+    for (width, height) in [(96, 25), (80, 24), (48, 13)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, "lab", &mut app)).unwrap();
+        let cells = terminal.backend().buffer().content();
+        let text: String = cells.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Resources") && text.contains("RUNNING"));
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "R" && c.bg == SELECTED && c.fg == GREEN)
+        );
     }
 }
 
@@ -630,7 +685,7 @@ fn details_replace_only_logs_and_follow_selection() {
             .collect()
     };
     let text = render(&mut app);
-    assert!(text.contains("Jobs") && text.contains("Details · 1"));
+    assert!(text.contains("Jobs") && text.contains("Resources") && text.contains("Details · 1"));
     assert!(text.contains("Requested   GPUs 0") && text.contains("/first"));
     app.move_by(1);
     let text = render(&mut app);

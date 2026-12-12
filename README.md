@@ -11,6 +11,8 @@ job_prefix = "test-"  # Optional job name filter
 refresh_interval = 15     # Queue refresh in seconds
 log_refresh_interval = 5  # Selected log refresh in seconds
 history_refresh_interval = 120  # Accounting refresh in seconds
+show_gpu = false                # Open the Resources tab on startup
+gpu_refresh_interval = 120      # Partition refresh while viewing Resources
 ```
 
 `SLURM_HOST` and `SLURM_JOB_PREFIX` override the corresponding settings.
@@ -49,3 +51,30 @@ the session. Older jobs may have no log path available from the controller.
 Press / to filter locally by job ID, name, state or node. Matching ignores
 case. Enter applies the filter, Esc cancels editing, and Esc in the list
 clears the applied filter.
+
+## Resources
+
+Press Tab to switch between Jobs and Resources. The g key also switches tabs
+from the job list. Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
+Esc returns to Jobs. Your filter, selection and paused log stay in place.
+
+- **My jobs** separates allocations from pending requests. It uses the configured
+  job name prefix. The temporary / filter only affects Jobs.
+- **GPUs by partition** shows unallocated GPUs over configured capacity in UP
+  partitions. Longer bars indicate more free capacity. Only IDLE and eligible
+  MIXED nodes contribute free GPUs. A node may appear in multiple partitions.
+  Reservations and scheduling policies can still prevent a job from starting.
+- **QoS** bars show the fraction of each configured per-user limit in use.
+  Active counts active jobs and Submit includes pending jobs. The totals cover
+  the remote login across all accounts and job prefixes. Amber indicates at
+  least 80% and red indicates a reached limit. A dash means no generic limit
+  was listed, a question mark means unavailable, and None marks a zero limit.
+  When space permits, the Account column shows associations, with @partition
+  for partition-specific entries and * for the default QoS. Association alone
+  does not guarantee eligibility or capture every site or shared limit.
+
+The first visit queries Slurm account associations and QoS definitions with
+sacctmgr. Successful discovery is cached for this session. Restart to pick up
+policy changes. Missing accounting access leaves the other panels usable.
+Queue usage follows refresh_interval. Partition polling stops on leaving
+Resources. Press r to refresh live data and retry failed account discovery.

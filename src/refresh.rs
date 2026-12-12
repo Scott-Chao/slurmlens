@@ -21,6 +21,12 @@ pub struct Refresh {
 }
 
 impl Refresh {
+    /// Drop the running query and its deadline while preserving the previous result status.
+    pub fn cancel(&mut self) {
+        self.query = None;
+        self.due = None;
+    }
+
     /// Schedule a launch after the given delay. Repeated requests replace the deadline unless a
     /// command is already running.
     pub fn request(&mut self, delay: Duration) {

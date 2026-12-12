@@ -3,6 +3,8 @@
 mod config;
 mod gpu;
 mod refresh;
+mod resource_ui;
+mod resources;
 mod slurm;
 mod theme;
 mod ui;
@@ -83,6 +85,7 @@ struct App {
     recent: Vec<Job>,
     jobs: Vec<Job>,
     history: Refresh,
+    resources: resources::Resources,
     /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
     paths: HashMap<(String, bool), String>,
     table: TableState,
@@ -300,7 +303,7 @@ impl App {
             .poll(config.refresh_interval, || connection.start(slurm::QUEUE))
         {
             if let Ok(output) = result {
-                self.live = slurm::jobs(&output, &config.job_prefix);
+                (self.live, self.resources.usage) = slurm::queue(&output, &config.job_prefix);
                 self.merge();
             }
             if self.history.updated.is_empty() && self.history.error.is_empty() {
@@ -314,6 +317,29 @@ impl App {
             if let Ok(output) = result {
                 self.recent = slurm::history(&output, &config.job_prefix);
                 self.merge();
+            }
+            changed = true;
+        }
+        let resources = &mut self.resources;
+        if let Some(result) = resources
+            .lookup
+            .poll(0, || connection.start(resources::CATALOG))
+        {
+            if let Ok(snapshot) = result {
+                resources.catalog = resources::Catalog::parse(&snapshot);
+                if resources.catalog.is_none() {
+                    resources.lookup.error = "Unrecognized account data".into();
+                }
+            }
+            changed = true;
+        }
+        if let Some(result) = resources
+            .nodes
+            .refresh
+            .poll(config.gpu_refresh_interval, || connection.start(gpu::QUERY))
+        {
+            if let Ok(snapshot) = result {
+                resources.nodes.summary = gpu::summarize(&snapshot);
             }
             changed = true;
         }
@@ -385,6 +411,9 @@ impl App {
 fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
     let connection = Connection::new(&config.host)?;
     let mut app = App::default();
+    if config.show_gpu {
+        app.resources.toggle();
+    }
     app.refresh();
     let mut redraw = true;
     loop {
@@ -396,6 +425,8 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
             app.history.wait(),
             app.log.wait(),
             app.details.as_ref().and_then(|view| view.refresh.wait()),
+            app.resources.lookup.wait(),
+            app.resources.nodes.refresh.wait(),
         ]
         .into_iter()
         .flatten()
@@ -415,6 +446,17 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
             }
             match key.code {
                 code if app.search.is_some() => app.edit_filter(code),
+                KeyCode::Tab | KeyCode::BackTab => app.resources.toggle(),
+                KeyCode::Char('g') if app.reader.is_none() || app.resources.visible => {
+                    app.resources.toggle()
+                }
+                KeyCode::Char('q') if app.resources.visible => break,
+                KeyCode::Esc if app.resources.visible => app.resources.toggle(),
+                KeyCode::Char('r') if app.resources.visible => {
+                    app.resources.refresh();
+                    app.queue.request(Duration::ZERO);
+                }
+                code if app.resources.visible => app.resources.key(code),
                 KeyCode::Esc | KeyCode::Char('q' | 'd') if app.details.is_some() => {
                     app.details = None;
                 }
@@ -446,6 +488,7 @@ fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
                 code if app.reader.is_some() => {
                     app.reader.as_mut().unwrap().scroll(code, &app.preview)
                 }
+
                 KeyCode::Char('/') => app.start_search(),
                 KeyCode::Esc if !app.filter.is_empty() => {
                     app.filter.clear();

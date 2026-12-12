@@ -8,11 +8,15 @@ use std::{env, fs, io, path::PathBuf};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub host: String,
-    /// Restrict the job list to names with this prefix.
+    /// Restricts displayed jobs and personal totals. Per-user QoS usage still covers the whole
+    /// queue.
     pub job_prefix: String,
     pub refresh_interval: u32,
     pub log_refresh_interval: u32,
     pub history_refresh_interval: u32,
+    /// Legacy configuration key that opens Resources instead of Activity at startup.
+    pub show_gpu: bool,
+    pub gpu_refresh_interval: u32,
 }
 
 impl Default for Config {
@@ -23,6 +27,8 @@ impl Default for Config {
             refresh_interval: 15,
             log_refresh_interval: 5,
             history_refresh_interval: 120,
+            show_gpu: false,
+            gpu_refresh_interval: 120,
         }
     }
 }

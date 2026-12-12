@@ -10,10 +10,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Fetch active jobs with the free-form job name last.
-pub const QUEUE: &str = "squeue --me --array --noheader \
-    --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT \
-    --Format='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,Name:0'";
+/// Try resource fields first. Mark the basic fallback for older Slurm installations.
+pub const QUEUE: &str = r#"
+queue() {
+    squeue --me --array --noheader --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT --Format="$1"
+}
+base='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,'
+if data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,Name:0"); then
+    printf '%s\n' "$data"
+else
+    echo '--jobs-only--'
+    queue "${base}Name:0"
+fi"#;
 
 /// Fetch job allocations over the last day without individual job steps.
 pub const HISTORY: &str = "SLURM_TIME_FORMAT=standard sacct --allocations --noheader --parsable2 \
@@ -93,29 +101,52 @@ impl Details {
     }
 
     pub fn resource(&self, key: &str) -> &str {
-        self.tres
-            .split(',')
-            .find_map(|item| item.strip_prefix(key)?.strip_prefix('='))
-            .unwrap_or_default()
+        crate::resources::resource(&self.tres, key).unwrap_or_default()
     }
 }
 
-pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
-    output
+/// Decode the queue body after its timestamp. Return prefix-matching rows and usage counters
+/// computed before filtering.
+pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) {
+    let basic = output.starts_with("--jobs-only--\n");
+    let mut usage = crate::resources::Usage {
+        prefix: prefix.into(),
+        complete: !basic,
+        ..Default::default()
+    };
+    let jobs = output
         .lines()
+        .filter(|line| !line.is_empty() && *line != "--jobs-only--")
         .filter_map(|line| {
-            let mut fields = line.splitn(5, '|').map(str::trim);
-            let job = Job {
-                id: fields.next()?.into(),
-                state: fields.next()?.into(),
-                time: fields.next()?.into(),
-                node: fields.next()?.into(),
-                name: fields.next()?.into(),
-                ..Job::default()
+            let mut fields = line.splitn(if basic { 5 } else { 8 }, '|').map(str::trim);
+            let id = fields.next()?;
+            let state = fields.next()?;
+            let time = fields.next()?;
+            let node = fields.next()?;
+            let (account, qos, tres) = if basic {
+                ("", "", "")
+            } else {
+                (fields.next()?, fields.next()?, fields.next()?)
             };
-            job.name.starts_with(prefix).then_some(job)
+            let name = fields.next()?;
+            // QoS user limits span accounts and jobs outside the configured name prefix.
+            usage.record(state, name, account, qos, tres);
+            name.starts_with(prefix).then(|| Job {
+                id: id.into(),
+                state: state.into(),
+                time: time.into(),
+                node: node.into(),
+                name: name.into(),
+                ..Default::default()
+            })
         })
-        .collect()
+        .collect();
+    (jobs, usage)
+}
+
+#[cfg(test)]
+pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
+    queue(&format!("--jobs-only--\n{output}"), prefix).0
 }
 
 impl Job {
