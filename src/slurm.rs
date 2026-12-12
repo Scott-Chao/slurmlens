@@ -337,6 +337,16 @@ impl<'a> Connection<'a> {
     /// Spawn a command and start draining both pipes immediately. The event loop collects
     /// completion through [Query::poll].
     pub fn start(&self, command: &str) -> io::Result<Query> {
+        self.spawn(command, false)
+    }
+
+    /// Preserve control bytes only for the log renderer. Diagnostics and metadata
+    /// continue to use the ordinary text-only transport.
+    pub fn start_log(&self, command: &str) -> io::Result<Query> {
+        self.spawn(command, true)
+    }
+
+    fn spawn(&self, command: &str, log: bool) -> io::Result<Query> {
         let mut child = self
             .ssh()
             .args([
@@ -350,8 +360,8 @@ impl<'a> Connection<'a> {
             .stderr(Stdio::piped())
             .spawn()?;
         Ok(Query {
-            stdout: drain(child.stdout.take().unwrap()),
-            stderr: drain(child.stderr.take().unwrap()),
+            stdout: drain(child.stdout.take().unwrap(), log),
+            stderr: drain(child.stderr.take().unwrap(), false),
             ssh: Ssh(child),
             started: Instant::now(),
         })
@@ -384,12 +394,14 @@ impl Drop for Ssh {
 }
 
 // Drain both pipes concurrently so large responses cannot stall SSH.
-fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<io::Result<String>> {
+fn drain(mut pipe: impl Read + Send + 'static, log: bool) -> JoinHandle<io::Result<String>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         pipe.read_to_end(&mut bytes)?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        text.retain(|c| c == '\n' || !c.is_control());
+        if !log {
+            text.retain(|c| c == '\n' || !c.is_control());
+        }
         Ok(text)
     })
 }

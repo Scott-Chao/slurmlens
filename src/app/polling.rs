@@ -178,7 +178,7 @@ impl App {
         let cached = self.paths.get(&key);
         if let Some(result) = self.log.poll(log_interval, || {
             let command = slurm::log_command(&key.0, key.1, cached)?;
-            connection.start(&command)
+            connection.start_log(&command)
         }) {
             match result {
                 Ok(mut text) => {
@@ -188,7 +188,9 @@ impl App {
                         && let Some((path, body)) = text.split_once('\n')
                         && let Some(path) = path.strip_prefix("path=")
                     {
-                        self.paths.insert(key, path.to_owned());
+                        if !path.chars().any(char::is_control) {
+                            self.paths.insert(key, path.to_owned());
+                        }
                         text = body.to_owned();
                     }
                     self.preview = if text.is_empty() {

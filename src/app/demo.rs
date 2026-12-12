@@ -239,6 +239,13 @@ fn log_for(job: &Job, stderr: bool) -> String {
         return format!("Job {} · stderr\n{message}", job.id);
     }
     let mut text = format!("Job {} · {}\n", job.id, job.name);
+    if job.id == "84200" {
+        for step in 1..=64 {
+            writeln!(text,"08:{:02}:{:02} INFO  epoch 3/10  step {step:04}  loss={:.4}  lr=2.5e-5  grad_norm=0.231  memory=32145MB", 53+step/10,step%10*6, 0.56-step as f64*0.003).unwrap();
+        }
+        text.push_str("[rank 0] \x1b[1mCheckpoint saved\x1b[0m  /demo/encoder/step-64.pt\nWARNING: validation cache is nearly full\nValidation: 20%|██        | 20/100\rValidation: 64%|██████▍   | 64/100 [00:32<00:18, 2.00it/s]");
+        return text;
+    }
     let count = match job.state.as_str() {
         "COMPLETED" => 100,
         "FAILED" => 4,

@@ -63,6 +63,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q' | 'd') if self.details.is_some() => {
                 self.details = None;
             }
+            KeyCode::Char('p') if self.details.is_none() => self.raw_log = !self.raw_log,
             KeyCode::Char('r') => self.refresh(),
             code if self.details.is_some()
                 && (self.reader.is_some()

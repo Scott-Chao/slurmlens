@@ -435,6 +435,11 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let paused = app.reader.as_ref().is_some_and(|r| r.paused.is_some());
     let mut right = Line::from(format!(" {stream} ").fg(if app.stderr { AMBER } else { TEXT }));
+    right.push_span(if app.raw_log {
+        " · Raw".fg(MUTED)
+    } else {
+        " · Pretty".fg(MUTED)
+    });
     if paused {
         right.push_span(" PAUSED ".fg(AMBER).bold());
     } else if !app.log.updated.is_empty() && area.width >= 55 {
@@ -499,7 +504,8 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             .paused
             .as_ref()
             .map_or(&app.preview, |(_, text)| text);
-        let paragraph = Paragraph::new(text.as_str()).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(app.log_view.lines(text, app.raw_log).to_vec())
+            .wrap(Wrap { trim: false });
         reader.page = body.height as usize;
         reader.bottom = paragraph.line_count(body.width).saturating_sub(reader.page);
         let top = reader
@@ -511,49 +517,10 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             body,
         );
     } else {
-        let mut lines: Vec<_> = app
-            .preview
-            .lines()
-            .rev()
-            .take(body.height.min(80) as usize)
-            .map(log_line)
-            .collect();
-        lines.reverse();
+        let lines = app.log_view.lines(&app.preview, app.raw_log);
+        let lines = lines[lines.len().saturating_sub(body.height as usize)..].to_vec();
         frame.render_widget(Paragraph::new(lines), body);
     }
-}
-
-/// Style log output while preserving the original text for inspection.
-fn log_line(text: &str) -> Line<'_> {
-    let mut line = Line::default();
-    let mut rest = text;
-    if let Some(time) = text.get(..8)
-        && time.bytes().enumerate().all(|(i, b)| {
-            if i == 2 || i == 5 {
-                b == b':'
-            } else {
-                b.is_ascii_digit()
-            }
-        })
-    {
-        line.push_span(time.fg(MUTED));
-        rest = &text[8..];
-    }
-    let (prefix, last) = rest.rsplit_once(' ').map_or(("", rest), |(_, last)| {
-        (&rest[..rest.len() - last.len()], last)
-    });
-    let progress = last.strip_suffix('%').or_else(|| {
-        last.split_once('/')
-            .filter(|(_, d)| d.parse::<u64>().is_ok())
-            .map(|(v, _)| v)
-    });
-    if progress.is_some_and(|v| v.parse::<u64>().is_ok()) {
-        line.push_span(prefix);
-        line.push_span(last.fg(BLUE).bold());
-    } else {
-        line.push_span(rest);
-    }
-    line
 }
 
 /// Prioritize shortcuts for the focused panel and fit hints to the available columns.
@@ -587,6 +554,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("Esc", "back"),
             ("d", "details"),
             ("e", "stream"),
+            ("p", "raw/pretty"),
             ("PgUp/Dn", "page"),
             ("r", "refresh"),
         ]
@@ -598,6 +566,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("d", "details"),
             ("q", "quit"),
             ("e", "stream"),
+            ("p", "raw/pretty"),
             ("r", "refresh"),
             ("Tab", "resources"),
         ]
@@ -622,7 +591,14 @@ fn log_styling_preserves_text() {
         "日志 第 1/5",
         "",
     ] {
-        assert_eq!(log_line(text).to_string(), text);
+        assert_eq!(
+            crate::log::LogView::default()
+                .lines(text, false)
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            text
+        );
     }
 }
 

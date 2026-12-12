@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod gpu;
 mod highlights;
+mod log;
 mod refresh;
 mod resources;
 mod slurm;

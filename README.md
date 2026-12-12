@@ -98,6 +98,13 @@ and timeline still include individual events.
 Use ↑/↓ to select a job, `e` to switch between stdout and
 stderr, `r` to refresh, and `q` to quit.
 
+Press `p` in the log preview or reader to toggle Pretty and Raw. Pretty preserves
+ANSI colors, dims timestamps and highlights level labels, exceptions and progress.
+It shows the last update of common single-line progress bars and expands tabs to
+four spaces. Raw shows control characters as escapes, including overwritten
+progress updates. Neither mode runs terminal commands. A snapshot can start
+mid-sequence, so complex terminal layouts may not be reproduced exactly.
+
 Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
 PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
 arrive. Press g to jump to the top, G to resume at the latest output, and

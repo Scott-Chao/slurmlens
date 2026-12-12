@@ -107,6 +107,8 @@ pub(super) struct App {
     queue: Refresh,
     stderr: bool,
     preview: String,
+    log_view: crate::log::LogView,
+    raw_log: bool,
     log: Refresh,
     reader: Option<Reader>,
     details: Option<DetailView>,
