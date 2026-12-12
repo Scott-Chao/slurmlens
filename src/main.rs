@@ -1,30 +1,29 @@
 //! Dashboard state, keyboard input and the terminal event loop.
 
 mod config;
+mod refresh;
 mod slurm;
 mod ui;
 
+use config::Config;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     widgets::TableState,
 };
-use slurm::{Connection, Job, Query};
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use refresh::Refresh;
+use slurm::{Connection, Job};
+use std::{io, time::Duration};
 
 /// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
 #[derive(Default)]
 struct App {
     jobs: Vec<Job>,
     table: TableState,
-    status: String,
+    queue: Refresh,
     stderr: bool,
     preview: String,
-    due: Option<Instant>,
-    log: Option<Query>,
+    log: Refresh,
 }
 
 impl App {
@@ -35,32 +34,30 @@ impl App {
 
     /// Preserve selection by full job ID when the queue changes order.
     fn replace(&mut self, jobs: Vec<Job>) {
-        let index = self
-            .selected()
-            .and_then(|old| jobs.iter().position(|job| job.id == old.id));
-        self.stderr &= index.is_some();
+        let old = self.selected();
+        let index = old.and_then(|old| jobs.iter().position(|job| job.id == old.id));
+        let keep_log = old
+            .zip(index)
+            .is_some_and(|(old, i)| old.state != "PENDING" && jobs[i].state != "PENDING");
+        self.stderr &= keep_log;
         self.table
             .select((!jobs.is_empty()).then_some(index.unwrap_or(0)));
-        self.status = if jobs.is_empty() {
-            "No matching jobs".into()
-        } else {
-            String::new()
-        };
         self.jobs = jobs;
-        self.schedule_preview();
+        if !keep_log {
+            self.schedule_preview();
+        }
     }
 
     /// Cancel stale work and debounce the next read. Pending jobs show their scheduling reason
     /// without querying log paths.
     fn schedule_preview(&mut self) {
-        // Dropping the previous query also stops its SSH child.
-        self.log = None;
-        self.due = None;
+        // Changing jobs or streams cancels the previous query and its timer.
+        self.log = Refresh::default();
         self.preview = match self.selected() {
             None => String::new(),
             Some(job) if job.state == "PENDING" => format!("Waiting · {}", job.node),
             Some(_) => {
-                self.due = Some(Instant::now() + Duration::from_millis(250));
+                self.log.request(Duration::from_millis(250));
                 "Loading…".into()
             }
         };
@@ -77,49 +74,67 @@ impl App {
             }
         }
     }
+
+    /// Schedule fresh data for the current view.
+    fn refresh(&mut self) {
+        self.queue.request(Duration::ZERO);
+        if self.selected().is_some_and(|job| job.state != "PENDING") {
+            self.log.request(Duration::ZERO);
+        }
+    }
+
+    /// Advance each active source once and report whether any completed query requires a
+    /// redraw.
+    fn tick(&mut self, connection: &Connection, config: &Config) -> bool {
+        let mut changed = false;
+        if let Some(result) = self
+            .queue
+            .poll(config.refresh_interval, || connection.start(slurm::QUEUE))
+        {
+            if let Ok(output) = result {
+                self.replace(slurm::jobs(&output, &config.job_prefix));
+            }
+            changed = true;
+        }
+        if let Some(index) = self.table.selected()
+            && let Some(result) = self.log.poll(config.log_refresh_interval, || {
+                let command = slurm::log_command(&self.jobs[index].id, self.stderr)?;
+                connection.start(&command)
+            })
+        {
+            match result {
+                Ok(text) if text.is_empty() => {
+                    self.preview = "Empty log · e switches stream".into()
+                }
+                Ok(text) => self.preview = text,
+                Err(_) if self.log.updated.is_empty() => self.preview.clear(),
+                Err(_) => {}
+            }
+            changed = true;
+        }
+        changed
+    }
 }
 
-/// Process input and collect SSH results without blocking on the remote queue.
-fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<()> {
-    let connection = Connection::new(host)?;
-    let mut app = App {
-        status: "Refreshing…".into(),
-        ..App::default()
-    };
-    let mut queue = Some(connection.start(slurm::QUEUE)?);
-    'draw: loop {
-        terminal.draw(|frame| ui::draw(frame, host, &mut app))?;
-        while queue.is_some() || app.due.is_some() || app.log.is_some() {
-            if let Some(result) = Query::poll(&mut queue) {
-                match result {
-                    Ok(output) => app.replace(slurm::jobs(&output, prefix)),
-                    Err(error) => app.status = format!("Queue unavailable · {error}"),
-                }
-                continue 'draw;
-            }
-            if app.due.is_some_and(|due| Instant::now() >= due) {
-                app.due = None;
-                let id = &app.selected().unwrap().id;
-                match slurm::log_command(id, app.stderr).and_then(|cmd| connection.start(&cmd)) {
-                    Ok(query) => app.log = Some(query),
-                    Err(error) => {
-                        app.preview = error.to_string();
-                        continue 'draw;
-                    }
-                }
-            }
-            if let Some(result) = Query::poll(&mut app.log) {
-                app.preview = match result {
-                    Ok(text) if text.is_empty() => "Empty log · e switches stream".into(),
-                    Ok(text) => text,
-                    Err(error) => error.to_string(),
-                };
-                continue 'draw;
-            }
-            if event::poll(Duration::from_millis(50))? {
-                break;
-            }
+/// Poll SSH results before drawing, then sleep until input arrives or the earliest timer
+/// expires. A timer wakeup alone does not require a redraw.
+fn run(terminal: &mut DefaultTerminal, config: &Config) -> io::Result<()> {
+    let connection = Connection::new(&config.host)?;
+    let mut app = App::default();
+    app.refresh();
+    let mut redraw = true;
+    loop {
+        if app.tick(&connection, config) || redraw {
+            terminal.draw(|frame| ui::draw(frame, &config.host, &mut app))?;
         }
+        let wait = app.queue.wait().into_iter().chain(app.log.wait()).min();
+        if let Some(wait) = wait
+            && !event::poll(wait)?
+        {
+            redraw = false;
+            continue;
+        }
+        redraw = true;
         if let Event::Key(key) = event::read()?
             && key.kind != KeyEventKind::Release
         {
@@ -128,10 +143,7 @@ fn run(terminal: &mut DefaultTerminal, host: &str, prefix: &str) -> io::Result<(
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                 KeyCode::Up | KeyCode::Char('k') => app.move_by(-1),
                 KeyCode::Down | KeyCode::Char('j') => app.move_by(1),
-                KeyCode::Char('r') if queue.is_none() => {
-                    queue = Some(connection.start(slurm::QUEUE)?);
-                    app.status = "Refreshing…".into();
-                }
+                KeyCode::Char('r') => app.refresh(),
                 KeyCode::Char('e' | 'o') if app.selected().is_some() => {
                     app.stderr = key.code == KeyCode::Char('e') && !app.stderr;
                     app.schedule_preview();
@@ -148,7 +160,7 @@ fn main() -> io::Result<()> {
         eprintln!("slurmlens: {error}");
         std::process::exit(1);
     });
-    ratatui::run(|terminal| run(terminal, &config.host, &config.job_prefix))
+    ratatui::run(|terminal| run(terminal, &config))
 }
 
 #[test]
@@ -156,8 +168,14 @@ fn keep_selection_on_refresh() {
     let mut app = App::default();
     app.replace(slurm::jobs("1|RUNNING|0|n|same\n2|RUNNING|0|n|same", ""));
     app.move_by(1);
+    app.stderr = true;
+    app.log = Refresh::default();
+    app.preview = "last snapshot".into();
     app.replace(slurm::jobs("2|RUNNING|0|n|same\n1|RUNNING|0|n|same", ""));
     assert_eq!(app.selected().unwrap().id, "2");
+    assert!(app.stderr);
+    assert_eq!(app.preview, "last snapshot");
+    assert!(app.log.wait().is_none());
     app.replace(vec![]);
     assert!(app.selected().is_none());
 }
@@ -169,11 +187,15 @@ fn new_selection_clears_the_previous_log() {
         "1|RUNNING|0|n|same\n2|PENDING|0|Priority|same",
         "",
     ));
-    assert!(app.due.is_some());
+    assert!(app.log.wait().is_some());
     app.preview = "old output".into();
     app.stderr = true;
     app.move_by(1);
     assert!(!app.stderr);
-    assert!(app.due.is_none());
+    assert!(app.log.wait().is_none());
     assert_eq!(app.preview, "Waiting · Priority");
+    app.refresh();
+    assert!(app.log.wait().is_none());
+    app.replace(slurm::jobs("2|RUNNING|0|n|same", ""));
+    assert!(app.log.wait().is_some());
 }

@@ -8,11 +8,20 @@ use `$XDG_CONFIG_HOME/slurmlens/config.toml` instead.
 ```toml
 host = "lab"          # SSH alias with non-interactive login
 job_prefix = "test-"  # Optional job name filter
+refresh_interval = 15     # Queue refresh in seconds
+log_refresh_interval = 5  # Selected log refresh in seconds
 ```
 
 `SLURM_HOST` and `SLURM_JOB_PREFIX` override the corresponding settings.
 An empty prefix shows all active jobs for the remote account.
 You can skip the file if you set `SLURM_HOST`.
+
+The intervals above are the defaults. Set either to `0` to disable that timer.
+The first load, selecting a job and manual refresh still work. Each timer
+starts after its query finishes. On failure, the last successful snapshot
+and its local time stay visible. Retries back off to 2×, 4× and 8× the interval.
+
+SlurmLens reuses a private OpenSSH connection and closes it on exit.
 
 Run `cargo run`. Use ↑/↓ to select a job, `e` to switch between stdout and
 stderr, `r` to refresh, and `q` to quit.

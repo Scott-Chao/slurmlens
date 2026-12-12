@@ -2,13 +2,27 @@
 
 use std::{env, fs, io, path::PathBuf};
 
-/// Connection settings and optional job name filter for this session.
-#[derive(Default, serde::Deserialize)]
+/// Session settings. Refresh intervals are seconds. Zero disables periodic queries while
+/// preserving explicit refreshes.
+#[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub host: String,
     /// Restrict the job list to names with this prefix.
     pub job_prefix: String,
+    pub refresh_interval: u32,
+    pub log_refresh_interval: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            job_prefix: String::new(),
+            refresh_interval: 15,
+            log_refresh_interval: 5,
+        }
+    }
 }
 
 /// Read the optional XDG configuration file, then apply environment overrides. Reject unknown
@@ -43,4 +57,19 @@ fn prefix_is_optional_but_typos_are_rejected() {
     assert_eq!(config.host, "lab");
     assert!(config.job_prefix.is_empty());
     assert!(toml::from_str::<Config>("job_prefx = 'test-'").is_err());
+}
+
+#[test]
+fn refresh_intervals_are_independent_and_nonnegative() {
+    let config: Config = toml::from_str("refresh_interval = 0").unwrap();
+    assert_eq!(
+        (config.refresh_interval, config.log_refresh_interval),
+        (0, 5)
+    );
+    let config: Config = toml::from_str("log_refresh_interval = 0").unwrap();
+    assert_eq!(
+        (config.refresh_interval, config.log_refresh_interval),
+        (15, 0)
+    );
+    assert!(toml::from_str::<Config>("refresh_interval = -1").is_err());
 }

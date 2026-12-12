@@ -13,12 +13,23 @@ use ratatui::{
 pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     let [header, area, preview, footer] =
         Layout::vertical([Length(1), Fill(1), Fill(1), Length(1)]).areas(frame.area());
+    let status = if !app.queue.error.is_empty() {
+        format!("Error · {}", app.queue.error)
+    } else if app.queue.updated.is_empty() {
+        "Refreshing…".into()
+    } else if app.jobs.is_empty() {
+        "No matching jobs".into()
+    } else {
+        String::new()
+    };
     frame.render_widget(
         Line::from(vec![
             " SlurmLens  ".cyan().bold(),
             host.into(),
-            "   ".into(),
-            app.status.as_str().yellow(),
+            "   Queue ".into(),
+            app.queue.updated.as_str().into(),
+            "  ".into(),
+            status.yellow(),
         ]),
         header,
     );
@@ -68,10 +79,16 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         } else {
             "stdout"
         };
-        let title = format!(" {} · {stream} · {} ", job.id, job.name);
-        let block = Block::default()
-            .borders(Borders::TOP)
-            .title(title.cyan().bold());
+        let mut title = Line::from(format!(" {} · {stream} ", job.id).cyan().bold());
+        if !app.log.updated.is_empty() {
+            title.push_span(format!("· {} ", app.log.updated));
+        }
+        if !app.log.error.is_empty() {
+            title.push_span(format!("· Error: {} ", app.log.error).yellow());
+        } else {
+            title.push_span(format!("· {} ", job.name).cyan());
+        }
+        let block = Block::default().borders(Borders::TOP).title(title);
         let height = preview.height.saturating_sub(1).min(80);
         let mut lines: Vec<_> = app
             .preview
