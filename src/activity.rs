@@ -23,6 +23,9 @@ pub enum Kind {
 }
 use Kind::*;
 
+/// Window choices in keyboard order. None selects the saved visit, numeric values are hours
+/// before the newest snapshot.
+pub const WINDOWS: [Option<i64>; 5] = [None, Some(1), Some(6), Some(12), Some(24)];
 /// Selectable event filters. Unresolved accounting rows appear in the combined view.
 pub const KINDS: [Kind; 5] = [Submitted, Started, Completed, Failed, Cancelled];
 impl Kind {
@@ -49,6 +52,8 @@ pub struct Event {
     pub at: i64,
     /// A change discovered at or before the comparison boundary after the previous snapshot.
     pub late: bool,
+    pub exit: String,
+    pub limit: String,
 }
 
 /// Session comparison state and derived rows. Refreshes replace observations while the visit
@@ -71,8 +76,12 @@ pub struct Activity {
     pub incomplete: bool,
     pub events: Vec<Event>,
     pub counts: BTreeMap<Kind, usize>,
+    /// Selected rolling window. None compares against the saved visit.
+    pub hours: Option<i64>,
+    pub new_failures: usize,
     pub filter: Option<Kind>,
     pub table: TableState,
+    pub highlights: crate::highlights::Highlights,
     /// Latest combined snapshot, including jobs waiting for accounting.
     observed: Visit,
 }
@@ -108,9 +117,38 @@ impl Activity {
         Some((body, offset))
     }
 
-    /// Resolve the cursor in the filtered event list.
+    /// Resolve the selected group's member indices against the current event list, or iterate
+    /// all filtered rows.
+    pub fn visible_events(&self) -> impl ExactSizeIterator<Item = &Event> {
+        let members = self
+            .highlights
+            .selected()
+            .filter(|_| self.highlights.opened);
+        let len = members.map_or(self.events.len(), |g| g.members.len());
+        (0..len).map(move |i| &self.events[members.map_or(i, |g| g.members[i])])
+    }
+
+    /// Resolve the cursor relative to the visible rows, including inside a highlight.
     pub fn selected(&self) -> Option<&Event> {
-        self.events.get(self.table.selected()?)
+        self.visible_events().nth(self.table.selected()?)
+    }
+
+    /// Move focus into the group's events and select its newest member.
+    pub fn open_highlight(&mut self) {
+        self.highlights.focused = false;
+        self.highlights.opened = true;
+        self.table = TableState::default().with_selected(Some(0));
+    }
+
+    /// Translate the selected member back to its position in the full event list.
+    pub fn close_highlight(&mut self) {
+        let index = self
+            .highlights
+            .selected()
+            .and_then(|g| g.members.get(self.table.selected()?).copied());
+        self.highlights.opened = false;
+        self.highlights.focused = true;
+        self.table.select(index);
     }
 
     /// Rotate the event filter and clear the old row selection before rebuilding.
@@ -126,6 +164,14 @@ impl Activity {
         let i = options.iter().position(|k| *k == self.filter).unwrap_or(0);
         self.filter = options[(i as isize + step).rem_euclid(options.len() as isize) as usize];
         self.table.select(None);
+    }
+
+    /// Change the time range without changing the event filter or writing a checkpoint.
+    pub fn cycle_window(&mut self, step: isize) {
+        let i = WINDOWS.iter().position(|h| *h == self.hours).unwrap_or(0);
+        self.hours = WINDOWS[(i as isize + step).rem_euclid(WINDOWS.len() as isize) as usize];
+        self.table = TableState::default();
+        self.highlights = Default::default();
     }
 
     /// Return the saved comparison boundary in Unix seconds, or zero before initialization.
@@ -190,19 +236,29 @@ impl Activity {
             } else {
                 previous.unwrap_or_else(|| snapshot.clone())
             });
+            if self.reset {
+                self.hours = None;
+            }
             self.reset = false;
             self.filter = None;
             self.table = TableState::default();
+            self.highlights = Default::default();
         }
         self.observed = snapshot;
         self.rebuild(live, history);
     }
 
-    /// Compare both sources against the saved visit, including late accounting records.
+    /// Derive events locally from both snapshots. Visit mode includes newly discovered late
+    /// records. Rolling windows use event time even for previously seen jobs. Restore selection
+    /// by job ID, event kind and timestamp after sorting.
     pub fn rebuild(&mut self, live: &[Job], history: &[Job]) {
         let Some(base) = &self.baseline else { return };
         let since = base.last_visit;
+        let now = self.queue_at.max(self.history_at);
         let floor = self.floor();
+        let start = self.hours.map(|hours| now - hours * 3600);
+        // The tab badge always reports new failures, independently of the viewed window.
+        let mut new_failures = BTreeSet::new();
         let selected = self.selected().map(|e| (e.id.clone(), e.kind, e.at));
         let mut events = Vec::new();
         let mut seen = BTreeSet::new();
@@ -222,10 +278,13 @@ impl Activity {
             })
             .collect::<Vec<_>>();
         for job in live.iter().chain(history).chain(&waiting) {
-            let old = base.active.get(&job.id);
+            let old = base.active.get(&job.id).filter(|_| start.is_none());
             let ended = job.ended;
             let recorded = base.ended.get(&job.id) == Some(&ended);
-            if ended > 0 && (recorded || ended < floor) {
+            if ended > 0 && ended >= floor && !recorded && job.failed() {
+                new_failures.insert((job.id.as_str(), ended));
+            }
+            if ended > 0 && ((start.is_none() && recorded) || ended < start.unwrap_or(floor)) {
                 continue;
             }
             if job.submitted == 0
@@ -235,18 +294,28 @@ impl Activity {
                 incomplete = true;
             }
             let mut emit = |kind, at, late| {
-                if at > 0
-                    && at >= floor
-                    && (at > since || late)
-                    && seen.insert((job.id.as_str(), kind, at))
-                {
+                let included = match start {
+                    Some(from) => (from..=now).contains(&at),
+                    None => at >= floor && (at > since || late),
+                };
+                if at > 0 && included && seen.insert((job.id.as_str(), kind, at)) {
                     events.push(Event {
                         id: job.id.clone(),
                         name: job.name.clone(),
                         state: job.state.clone(),
                         kind,
                         at,
-                        late,
+                        late: start.is_none() && late,
+                        exit: if kind == Failed {
+                            job.exit.clone()
+                        } else {
+                            String::new()
+                        },
+                        limit: if kind == Failed && job.state == "TIMEOUT" {
+                            job.details.limit.clone()
+                        } else {
+                            String::new()
+                        },
                     });
                 }
             };
@@ -268,7 +337,10 @@ impl Activity {
             emit(kind, ended, ended <= since);
         }
         for (id, active) in &self.observed.active {
-            if let Some(at) = active.missing_since {
+            if let Some(at) = active
+                .missing_since
+                .filter(|at| start.is_none_or(|from| *at >= from))
+            {
                 events.push(Event {
                     id: id.clone(),
                     name: String::new(),
@@ -276,6 +348,8 @@ impl Activity {
                     kind: Accounting,
                     at,
                     late: false,
+                    exit: String::new(),
+                    limit: String::new(),
                 });
             }
         }
@@ -285,19 +359,20 @@ impl Activity {
                 .then(a.id.cmp(&b.id))
         });
         self.incomplete = incomplete;
+        self.new_failures = new_failures.len();
         self.counts.clear();
         for e in &events {
             *self.counts.entry(e.kind).or_default() += 1;
         }
         events.retain(|e| self.filter.is_none_or(|kind| kind == e.kind));
+        self.highlights.rebuild(&events);
+        self.events = events;
         let index = selected.and_then(|(id, kind, at)| {
-            events
-                .iter()
+            self.visible_events()
                 .position(|e| e.id == id && e.kind == kind && e.at == at)
         });
         self.table
-            .select((!events.is_empty()).then_some(index.unwrap_or(0)));
-        self.events = events;
+            .select((!self.events.is_empty()).then_some(index.unwrap_or(0)));
     }
 }
 
@@ -411,6 +486,57 @@ mod tests {
         assert!(a.floor() > a.since());
         assert_eq!(a.events.len(), 1);
         assert_eq!(a.events[0].kind, Completed);
+    }
+
+    #[test]
+    fn rolling_windows_include_seen_events_and_keep_the_visit_badge() {
+        let mut a = session(200000);
+        let (live, _) = slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|196000|199900|test", "");
+        let mut history = slurm::history(
+            "1|FAILED|1|n|196400|1:0|gpu|110000|111000|1||/work|test
+2|FAILED|1|n|178400|1:0|gpu|110000|111000|1||/work|test
+3|FAILED|1|n|156800|1:0|gpu|110000|111000|1||/work|test
+5|FAILED|1|n|113600|1:0|gpu|110000|111000|1||/work|test
+6|FAILED|1|n|113599|1:0|gpu|110000|111000|1||/work|test",
+            "",
+        );
+        a.update(&live, &history, None);
+        assert!(a.events.is_empty());
+        for (hours, failures) in [(1, 1), (6, 2), (12, 3), (24, 4)] {
+            a.cycle_window(1);
+            a.rebuild(&live, &history);
+            assert_eq!(a.hours, Some(hours));
+            assert_eq!(a.counts[&Failed], failures);
+            assert_eq!(a.counts[&Started], 1);
+            assert_eq!(a.counts.contains_key(&Submitted), hours > 1);
+            assert_eq!(a.new_failures, 0);
+            assert!(!a.events.iter().any(|e| e.late));
+        }
+        a.open_highlight();
+        a.filter = Some(Failed);
+        a.queue_at += 1;
+        a.history_at += 1;
+        history.extend(slurm::history(
+            "7|FAILED|1|n|200001|1:0|gpu|110000|111000|1||/work|test",
+            "",
+        ));
+        a.update(&live, &history, None);
+        assert_eq!(a.new_failures, 1);
+        assert_eq!(a.visible_events().len(), 4);
+        a.cycle_window(1);
+        a.rebuild(&live, &history);
+        assert_eq!(a.hours, None);
+        assert!(!a.highlights.opened);
+        assert_eq!(a.since(), 200000);
+        assert_eq!(a.filter, Some(Failed));
+        assert_eq!(a.events.len(), 1);
+        assert_eq!(a.events[0].id, "7");
+        a.cycle_window(-1);
+        assert_eq!(a.hours, Some(24));
+        a.reset = true;
+        a.update(&live, &history, None);
+        assert_eq!(a.hours, None);
+        assert_eq!(a.new_failures, 0);
     }
 }
 

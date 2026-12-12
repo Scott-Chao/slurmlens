@@ -4,6 +4,7 @@ mod activity;
 mod activity_ui;
 mod config;
 mod gpu;
+mod highlights;
 mod refresh;
 mod resource_ui;
 mod resources;
@@ -288,11 +289,29 @@ impl App {
         }
     }
 
-    /// Filter events and jump to the selected job. Reset requires two fresh snapshots.
+    /// Route keys between highlights and individual events. Window and filter changes reuse
+    /// local snapshots. A reset requests fresh data from both sources.
     fn activity_key(&mut self, key: KeyCode) {
         use KeyCode::*;
         match key {
+            Char('t' | 'T') => {
+                self.activity
+                    .cycle_window(if key == Char('t') { 1 } else { -1 });
+                self.activity.rebuild(&self.live, &self.recent);
+            }
+            Esc if self.activity.highlights.opened => self.activity.close_highlight(),
+            Esc if self.activity.highlights.focused => self.activity.highlights.focused = false,
+            Char('s') if !self.activity.highlights.groups.is_empty() => {
+                if self.activity.highlights.opened {
+                    self.activity.close_highlight();
+                } else {
+                    self.activity.highlights.focused = !self.activity.highlights.focused;
+                }
+            }
+            Enter if self.activity.highlights.focused => self.activity.open_highlight(),
+            Char('d') if self.activity.highlights.focused => {}
             Left | Right | Char('h' | 'l') | Esc => {
+                self.activity.highlights = Default::default();
                 if key == Esc {
                     self.activity.filter = None;
                     self.activity.table.select(None);
@@ -315,10 +334,17 @@ impl App {
                 self.history.request(Duration::ZERO);
             }
             _ => {
-                let Some(index) = self.activity.table.selected() else {
+                let a = &mut self.activity;
+                let (table, len) = if a.highlights.focused {
+                    (&mut a.highlights.table, a.highlights.groups.len())
+                } else {
+                    let len = a.visible_events().len();
+                    (&mut a.table, len)
+                };
+                let Some(index) = table.selected() else {
                     return;
                 };
-                let last = self.activity.events.len() - 1;
+                let last = len - 1;
                 let next = match key {
                     Up | Char('k') => index.saturating_sub(1),
                     Down | Char('j') => (index + 1).min(last),
@@ -328,7 +354,7 @@ impl App {
                     End | Char('G') => last,
                     _ => return,
                 };
-                self.activity.table.select(Some(next));
+                table.select(Some(next));
             }
         }
     }

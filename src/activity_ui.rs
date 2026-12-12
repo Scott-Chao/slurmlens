@@ -1,8 +1,8 @@
-//! Show changes since the previous successful visit.
+//! Render the comparison window, highlights and event evidence from a single Activity snapshot.
 
 use crate::{
     App,
-    activity::{KINDS, Kind},
+    activity::{KINDS, Kind, WINDOWS},
     slurm,
     theme::*,
 };
@@ -25,13 +25,116 @@ fn color(kind: Kind) -> Color {
     }
 }
 
-/// Render filtered events with their time range and any gaps in coverage.
+fn group_label(k: &crate::highlights::Key) -> &'static str {
+    match k.state.as_str() {
+        "OUT_OF_MEMORY" => "OOM",
+        "TIMEOUT" => "Timeout",
+        "NODE_FAIL" => "Node failed",
+        "BOOT_FAIL" => "Boot failed",
+        "PREEMPTED" => "Preempted",
+        _ => k.kind.label(),
+    }
+}
+
+/// Describe the failure fields that distinguish otherwise similar groups.
+fn evidence(k: &crate::highlights::Key) -> String {
+    if !k.limit.is_empty() {
+        format!("limit {}", k.limit)
+    } else if !k.exit.is_empty() {
+        format!("exit {}", k.exit)
+    } else {
+        String::new()
+    }
+}
+
+/// Render grouped changes with the cluster clock and the current group selection.
+fn highlights(
+    frame: &mut Frame,
+    area: Rect,
+    h: &mut crate::highlights::Highlights,
+    offset: time::UtcOffset,
+) {
+    let width = area.width;
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(if h.focused { BLUE } else { EDGE })
+        .padding(ratatui::widgets::Padding::right(1))
+        .title(" Highlights · by name ".fg(BLUE).bold());
+    if width >= 42 {
+        let hint = if h.focused {
+            format!(
+                " {}/{} ",
+                h.table.selected().unwrap_or(0) + 1,
+                h.groups.len()
+            )
+        } else {
+            format!(
+                " s · {} {} ",
+                h.groups.len(),
+                if h.groups.len() == 1 {
+                    "group"
+                } else {
+                    "groups"
+                }
+            )
+        };
+        block = block.title(Line::from(hint).fg(MUTED).right_aligned());
+    }
+    let mut widths = vec![Length(if width >= 66 { 16 } else { 14 }), Fill(1)];
+    if width >= 66 {
+        widths.push(Length(19));
+    }
+    if width >= 44 {
+        widths.push(Length(if width >= 80 { 17 } else { 11 }));
+    }
+    let rows = h.groups.iter().map(|g| {
+        let k = &g.key;
+        let label = group_label(k);
+        let detail = evidence(k);
+        let clock = |at| {
+            let date = slurm::timestamp(at, offset);
+            date.get(11..if width >= 80 { 19 } else { 16 })
+                .unwrap_or("—")
+                .to_owned()
+        };
+        let mut cells = vec![
+            Cell::from(format!("{:>3} {}", g.members.len(), label))
+                .fg(color(k.kind))
+                .bold(),
+            Cell::from(k.name.as_str()),
+        ];
+        if width >= 66 {
+            cells.push(Cell::from(detail).fg(MUTED));
+        }
+        if width >= 44 {
+            cells.push(Cell::from(format!("{}–{}", clock(g.first), clock(g.last))).fg(MUTED));
+        }
+        Row::new(cells)
+    });
+    let table = Table::new(rows, widths).block(block).column_spacing(2);
+    if h.focused {
+        frame.render_stateful_widget(
+            table
+                .highlight_symbol("› ".fg(BLUE))
+                .row_highlight_style(Style::new().bg(SELECTED)),
+            area,
+            &mut h.table,
+        );
+    } else {
+        frame.render_widget(table, area);
+    }
+}
+
+/// Allocate space between highlights and events according to focus. Report coverage gaps
+/// alongside the comparison window.
 pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
     let a = &mut app.activity;
     let width = usize::from(area.width);
     let offset = a.offset.unwrap_or(time::UtcOffset::UTC);
     let now = a.queue_at.max(a.history_at);
-    let start = a.since().max(a.floor());
+    let start = a
+        .hours
+        .map_or_else(|| a.since().max(a.floor()), |h| now - h * 3600);
     let partial = a.since() < a.floor();
     let mut info = Line::from(" ".to_owned());
     if a.baseline.is_none() {
@@ -44,7 +147,9 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         let stamp = slurm::timestamp(start, offset);
         let since = stamp.get(5..16).unwrap_or("").replace('T', " ");
         let elapsed = (now - start).max(0);
-        let label = if partial {
+        let label = if let Some(hours) = a.hours {
+            format!("Last {hours}h · since {since}")
+        } else if partial {
             "Last 24h · partial coverage".to_owned()
         } else {
             format!(
@@ -56,7 +161,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         info.push_span(label.bold());
         if a.reset {
             info.push_span("   Resetting…".fg(AMBER));
-        } else if a.first && width > 55 {
+        } else if a.first && a.hours.is_none() && width > 55 {
             info.push_span("   First visit".fg(MUTED));
         }
         if width >= 81 {
@@ -71,6 +176,22 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         }
     }
     let mut status = vec![info];
+    if a.baseline.is_some() {
+        let mut windows = Line::from(" t/T ".fg(BLUE).bold());
+        for hours in WINDOWS {
+            let label = match hours {
+                None if width >= 44 => " Since last visit ".to_owned(),
+                None => " Visit ".to_owned(),
+                Some(h) => format!(" {h}h "),
+            };
+            windows.push_span(if a.hours == hours {
+                label.bg(SELECTED).fg(BLUE).bold()
+            } else {
+                label.fg(MUTED)
+            });
+        }
+        status.push(windows);
+    }
     if !a.warning.is_empty() {
         status.push(Line::from(format!(" {}", a.warning)).fg(AMBER));
     }
@@ -80,7 +201,9 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
     if let Some(n) = a.counts.get(&Kind::Accounting) {
         status.push(Line::from(format!(" {n} awaiting accounting")).fg(AMBER));
     }
-    if a.baseline.is_some() && (!a.first || !a.counts.is_empty() || a.filter.is_some()) {
+    if a.baseline.is_some()
+        && (a.hours.is_some() || !a.first || !a.counts.is_empty() || a.filter.is_some())
+    {
         let mut filters = Line::from(" ");
         let all: usize = a.counts.values().sum();
         for kind in std::iter::once(None).chain(KINDS.map(Some)) {
@@ -108,26 +231,55 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         .min(usize::from(area.height.saturating_sub(3))) as u16;
     let [summary, body] = Layout::vertical([Length(rows), Fill(1)]).areas(area);
     frame.render_widget(info, summary);
+    let groups = &mut a.highlights;
+    let summary_height = if groups.groups.is_empty() || groups.opened {
+        0
+    } else if groups.focused {
+        body.height.min(groups.groups.len().min(8) as u16 + 2)
+    } else if body.height >= 8 {
+        body.height
+            .saturating_sub(5)
+            .min(groups.groups.len().min(3) as u16 + 2)
+    } else {
+        0
+    };
+    let [highlights_area, body] = Layout::vertical([Length(summary_height), Fill(1)]).areas(body);
+    if summary_height > 0 {
+        highlights(frame, highlights_area, groups, offset);
+    }
+    let title = if let Some(group) = groups.selected().filter(|_| groups.opened) {
+        let mut title = format!(" {} {} ", group.members.len(), group_label(&group.key));
+        let detail = evidence(&group.key);
+        if !detail.is_empty() {
+            title.push_str(&format!("· {detail} "));
+        }
+        title.push_str(&format!("· {} ", group.key.name));
+        title
+    } else {
+        " Activity ".into()
+    };
     let mut panel = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(BLUE)
-        .title(" Activity ".fg(BLUE).bold());
-    if width >= 42 && !app.history.updated.is_empty() {
+        .border_style(if groups.focused { EDGE } else { BLUE })
+        .title(title.clone().fg(BLUE).bold());
+    if width >= title.len() + 30 && !app.history.updated.is_empty() {
         panel = panel.title(
             Line::from(format!(" History {} ", app.history.updated))
                 .fg(MUTED)
                 .right_aligned(),
         );
     }
-    if a.events.is_empty() {
+    if body.height < 3 {
+        // The focused highlights fill very short terminals.
+    } else if a.events.is_empty() {
         let msg = if !app.queue.error.is_empty() || !app.history.error.is_empty() || a.incomplete {
             "Incomplete data · r to refresh"
         } else if a.baseline.is_none() {
             "Waiting for the first snapshot…"
         } else if a.filter.is_some() {
             "No matching events"
-        } else if a.first {
-            "Tracking from this visit · Tab to view jobs"
+        } else if a.first && a.hours.is_none() {
+            "Tracking from this visit · T for the last 24h · Tab for Jobs"
         } else {
             "No changes in the observed window"
         };
@@ -151,7 +303,8 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
             widths.push(Length(15));
             labels.push("LATEST STATE");
         }
-        let event_rows = a.events.iter().map(|e| {
+        let mut state = a.table;
+        let event_rows = a.visible_events().map(|e| {
             let date = slurm::timestamp(e.at, offset);
             let stamp = if e.kind == Kind::Accounting {
                 "—".into()
@@ -179,22 +332,51 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         if width >= 90 {
             table = table.column_spacing(2);
         }
-        frame.render_stateful_widget(table, body, &mut a.table);
+        if a.highlights.focused {
+            table = table
+                .row_highlight_style(Style::default())
+                .highlight_symbol("  ");
+        }
+        frame.render_stateful_widget(table, body, &mut state);
+        a.table = state;
     }
     let mut hints = Line::default();
-    if a.selected().is_some_and(|e| e.late) {
+    if !a.highlights.focused && a.selected().is_some_and(|e| e.late) {
         hints.push_span(" Late record ".fg(AMBER));
     }
-    for (key, label) in [
-        ("Tab", "Jobs"),
-        ("←→", "filter"),
-        ("↑↓", "select"),
-        ("Enter", "job"),
-        ("C", "reset"),
-        ("d", "details"),
-        ("r", "refresh"),
-        ("q", "quit"),
-    ] {
+    let keys: &[(&str, &str)] = if a.highlights.focused {
+        &[
+            ("↑↓", "select"),
+            ("Enter", "open group"),
+            ("Esc", "events"),
+            ("←→", "filter"),
+            ("Tab", "Jobs"),
+        ]
+    } else if a.highlights.opened {
+        &[
+            ("Esc", "back"),
+            ("↑↓", "select"),
+            ("Enter", "job"),
+            ("d", "details"),
+            ("r", "refresh"),
+        ]
+    } else {
+        &[
+            ("s", "summary"),
+            ("Tab", "Jobs"),
+            ("←→", "filter"),
+            ("↑↓", "select"),
+            ("Enter", "job"),
+            ("C", "reset"),
+            ("d", "details"),
+            ("r", "refresh"),
+            ("q", "quit"),
+        ]
+    };
+    for &(key, label) in keys {
+        if key == "s" && a.highlights.groups.is_empty() {
+            continue;
+        }
         if hints.width() + key.chars().count() + label.len() + 3 > width {
             break;
         }
@@ -241,6 +423,7 @@ fn activity_filters_and_opens_the_exact_failed_task() {
             .collect();
         let text = rows.join("\n");
         assert!(text.contains("Activity") && text.contains("Failed 1") && text.contains("2_1"));
+        assert!(!text.contains("Highlights"));
     }
     app.activity_key(KeyCode::Left);
     app.activity_key(KeyCode::Left);
@@ -252,4 +435,79 @@ fn activity_filters_and_opens_the_exact_failed_task() {
     assert_eq!(app.filter, "other");
     assert_eq!(app.selected().unwrap().id, "2_2");
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
+}
+
+#[test]
+fn drill_into_repeated_failures_and_keep_selection_across_refresh() {
+    use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
+    let mut app = App::default();
+    app.activity.visible = true;
+    app.activity.queue_at = 1797090000;
+    app.activity
+        .history_header("user|lab\n1797090000|+0800\n")
+        .unwrap();
+    app.activity.update(&[], &[], None);
+    app.activity.warning.clear();
+    app.activity.first = false;
+    app.activity.history_at += 5000;
+    app.activity.queue_at += 5000;
+    app.queue.updated = "00:58:00".into();
+    app.history.updated = "00:57:59".into();
+    app.recent = slurm::history(
+        "2_1|FAILED|2|n|1797090100|1:0|gpu|1797090001|1797090002|1||/work|probe-score
+2_2|FAILED|2|n|1797091200|1:0|gpu|1797090001|1797090003|1||/work|probe-score
+2_3|FAILED|2|n|1797091201|2:0|gpu|1797090001|1797090003|1||/work|probe-score
+3_1|TIMEOUT|2|n|1797090080|0:0|gpu|1797080001|1797080003|01:00:00||/work|train-7b
+3_2|TIMEOUT|2|n|1797090090|0:0|gpu|1797080001|1797080003|01:00:00||/work|train-7b
+4_1|COMPLETED|2|n|1797090100|0:0|gpu|1797080001|1797080003|1||/work|eval-batch
+4_2|COMPLETED|2|n|1797090102|0:0|gpu|1797080001|1797080003|1||/work|eval-batch",
+        "",
+    );
+    app.merge();
+    app.activity.update(&app.live, &app.recent, None);
+    let render = |app: &mut App, width: u16, height| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| super::ui::draw(f, "host", app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let all = render(&mut app, 80, 22);
+
+    assert!(all.contains("2 Failed") && all.contains("exit 1:0") && all.contains("limit 01:00:00"));
+    assert_eq!(app.activity.highlights.groups.len(), 3);
+    app.activity_key(KeyCode::Char('s'));
+    let narrow = render(&mut app, 48, 13);
+
+    assert!(narrow.contains("Highlights") && narrow.contains("probe-score"));
+    app.activity_key(KeyCode::Enter);
+    let group = render(&mut app, 80, 16);
+    assert!(group.contains("exit 1:0"));
+    assert!(group.contains("2_1") && group.contains("2_2") && !group.contains("2_3"));
+    app.activity_key(KeyCode::Down);
+    assert_eq!(app.activity.selected().unwrap().id, "2_1");
+    app.recent.extend(slurm::history(
+        "2_4|FAILED|2|n|1797092000|1:0|gpu|1797090001|1797090003|1||/work|probe-score",
+        "",
+    ));
+    app.activity.update(&app.live, &app.recent, None);
+    assert_eq!(app.activity.visible_events().count(), 3);
+    assert_eq!(app.activity.selected().unwrap().id, "2_1");
+    app.activity_key(KeyCode::Enter);
+    assert!(app.stderr && !app.activity.visible);
+    assert_eq!(app.selected().unwrap().id, "2_1");
+    app.change_tab(-1);
+    assert_eq!(app.activity.selected().unwrap().id, "2_1");
+    app.activity_key(KeyCode::Esc);
+    assert!(app.activity.highlights.focused);
+    app.activity_key(KeyCode::Esc);
+    assert_eq!(app.activity.selected().unwrap().id, "2_1");
+    app.activity_key(KeyCode::Right);
+    assert_eq!(app.activity.filter, Some(Kind::Submitted));
+    assert_eq!(app.activity.highlights.groups.len(), 1);
 }

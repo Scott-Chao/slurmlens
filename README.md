@@ -37,8 +37,14 @@ show events since the previous successful opening. Refreshes keep the current
 comparison point fixed. Press **Shift+C** in Activity to refresh both sources
 and start a new comparison. If a query fails the previous baseline stays in place.
 
+- Press **t** to cycle through Since last visit, 1h, 6h, 12h and 24h.
+  **Shift+T** cycles backwards, so it opens the last 24 hours directly
+  from the default view. Both the event list and Highlights use the selected
+  window. Switching windows keeps the event filter and saved visit intact.
+  The red tab count always tracks failures since the previous visit.
+  Shift+C returns to the default window after a successful reset.
 - Use ←/→ or h/l to filter by event and ↑/↓ or j/k to select a row. Esc
-  clears the event filter. The red count beside Activity tracks new failures.
+  clears the event filter.
 - Enter opens the corresponding job and its log preview. Press d for details.
   Esc from the job list returns to Activity and restores the previous Jobs filter.
 - Submitted, Started, Completed, Failed and Cancelled count events. One job
@@ -56,6 +62,21 @@ Visit records live in `$XDG_STATE_HOME/slurmlens/visits.toml` or
 and job prefix has its own comparison point. Records contain job IDs, states
 and times. Log contents stay out of this file. Deleting it resets visit history.
 If storage is unavailable, Activity works within the current session.
+
+### Highlights
+
+Activity summarizes repeated events above the timeline. Each row covers at
+least two distinct job IDs with the same name and event type in the current
+comparison window. Failures also match by Slurm state and exit code. Timeouts
+match by time limit as well. Matching names alone do not establish retries or
+a shared experiment.
+
+Press **s** to focus Highlights, ↑/↓ to select a group and Enter to list its
+events. Enter on an event opens the job. Esc steps back through the views.
+The summary shows up to three groups initially, with failures first. In All,
+a grouped outcome takes precedence over submission and start summaries for
+the same name. Use ←/→ to see those summaries separately. The event counts
+and timeline still include individual events.
 
 ## Jobs
 

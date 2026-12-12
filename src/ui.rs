@@ -25,12 +25,7 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
             label.fg(MUTED)
         }
     };
-    let failures = app
-        .activity
-        .counts
-        .get(&crate::activity::Kind::Failed)
-        .copied()
-        .unwrap_or(0);
+    let failures = app.activity.new_failures;
     let mut tabs_line = Line::from(vec![" ".into(), tab(" Activity ", app.activity.visible)]);
     if failures > 0 {
         tabs_line.push_span(format!("({failures}) ").fg(RED).bold());
