@@ -1,177 +1,118 @@
 # SlurmLens
 
-Browse active Slurm jobs and the last 24 hours of history and preview their logs over SSH.
+[![License: MIT](docs/badges/license.svg)](LICENSE)
+[![Language: Rust](docs/badges/rust.svg)](Cargo.toml)
+![Platform: Linux](docs/badges/linux.svg)
+[![Cluster access: read-only](docs/badges/access.svg)](#why-slurmlens)
+[![Demo: no cluster needed](docs/badges/demo.svg)](#try-it-offline)
+
+**What changed in your experiments while you were away?**
+
+SlurmLens is a read-only terminal dashboard for researchers running experiments
+on Slurm. Open it after a night of runs to see what changed, decide what needs
+a closer look, and get to the job record or log behind it.
+
+![SlurmLens Activity in the offline demo: 12 failures with exit code 1:0, four timeouts and 96 completions for eval-retrieval.](docs/images/activity.png)
+
+## Why SlurmLens?
+
+`squeue` shows what is running or waiting now. `tail` shows what one job wrote.
+When you return to a busy cluster, you still have to work out what changed
+since you last looked, which failures share a symptom, and what to inspect first.
+
+- **Start with what changed.** Activity compares against your last successful
+  visit, within the history your site makes available. It groups repeated
+  failures by job name, state and exit code so you can pick where to look.
+- **Follow a summary to the evidence.** Open an individual job to inspect its
+  full JobID, exit status, working directory and available logs. A Slurm
+  `COMPLETED` state and a log that ends at 84 of 200 batches tell you different
+  things. SlurmLens puts those records within reach; you decide what counts as
+  a successful experiment.
+- **Keep control of the cluster.** SlurmLens queries your login node through
+  OpenSSH and reads logs on demand. No remote service, batch-script changes or
+  agent integration are required. It never submits, cancels or reruns jobs,
+  whether you launched them by hand or automated the submission.
 
 ## Try it offline
 
-Run `slurmlens --demo` (or `cargo run -- --demo` from source). The **DEMO** dashboard
-uses a reproducible snapshot without loading configuration, contacting SSH or
-reading or writing visit records. Restart to restore the initial scenario.
+From the source tree, with a recent stable Rust toolchain:
 
-- Press `s`, Enter, Enter to inspect a group of failures and read one task's
-  stderr. Press `d` for details and Esc to step back.
-- In Activity, press `r` then Home to see the delayed record for job `84190`.
-  The simulation stays paused between actions. Shift+C resets the comparison in memory. Try Shift+T for 24h.
-- In Jobs, search for `84231_` to see the array. Tab to Resources to inspect
-  partition capacity and per-user QoS limits.
+```sh
+cargo run --locked -- --demo
+```
+
+Already installed? Run `slurmlens --demo`. The demo uses synthetic data,
+skips SSH and configuration, and leaves visit history untouched. Restart
+it to get the same snapshot.
+
+1. **Activity** · Press `s` to select the 12 failures with exit code `1:0`.
+   Press **Enter** to see the individual tasks.
+2. **Jobs** · Press **Enter** again. Task `84231_107` failed because it
+   couldn't find an embeddings shard. Press `d` to check the working
+   directory and log paths.
+3. **Resources** · Press **Tab**. The demo shows eight unallocated A100s,
+   but the user has reached the GPU limit for the `normal` QoS. Press
+   `q` to quit.
+
+<details>
+<summary>Jobs · Inspect stderr for a single array task</summary>
+
+![Demo Jobs filtered to 84231_107, showing the exit code and a FileNotFoundError in evaluate.py.](docs/images/jobs.png)
+
+</details>
+
+<details>
+<summary>Resources · Compare allocations, pending requests and quota usage</summary>
+
+![Demo Resources showing 12 allocated GPUs, eight requested and the normal QoS GPU limit reached.](docs/images/resources.png)
+
+</details>
+
+## Install from source
+
+On Linux, including Linux inside WSL2, run this from the source tree:
+
+```sh
+cargo install --locked --path .
+```
+
+Make sure Cargo's binary directory (normally `~/.cargo/bin`) is on your
+`PATH`. The demo has been checked on x86-64 Linux under WSL2. Native
+Windows is not supported.
 
 ## Connect to a cluster
 
-Create `~/.config/slurmlens/config.toml`. If `XDG_CONFIG_HOME` is an absolute path,
-use `$XDG_CONFIG_HOME/slurmlens/config.toml` instead.
+Use an SSH alias that can run commands without a password prompt. Replace
+`lab` with your alias. Check that Slurm is available in a non-interactive
+shell, then launch the dashboard:
 
-```toml
-host = "lab"          # SSH alias with non-interactive login
-job_prefix = "test-"  # Optional job name filter
-refresh_interval = 15     # Queue refresh in seconds
-log_refresh_interval = 5  # Selected log refresh in seconds
-history_refresh_interval = 120  # Accounting refresh in seconds
-show_gpu = false                # Open the Resources tab on startup
-gpu_refresh_interval = 120      # Partition refresh while viewing Resources
+```sh
+ssh -o BatchMode=yes lab 'squeue --me'
+SLURM_HOST=lab slurmlens
 ```
 
-`SLURM_HOST` and `SLURM_JOB_PREFIX` override the corresponding settings.
-An empty prefix shows all jobs in this window for the remote account.
-You can skip the file if you set `SLURM_HOST`.
+To save the alias, create `~/.config/slurmlens/config.toml`:
 
-The intervals above are the defaults. Set an interval to `0` to disable that timer.
-The first load, selecting a job and manual refresh still work. Each timer
-starts after its query finishes. On failure, the last successful snapshot
-and its local time stay visible. Retries back off to 2×, 4× and 8× the interval.
+```toml
+host = "lab"
+# job_prefix = "eval-"  # Optional: show only jobs whose names start with eval-
+```
 
-SlurmLens reuses a private OpenSSH connection and closes it on exit.
+The first successful queue and accounting queries establish a local
+baseline. On later visits, **Activity** shows changes since the previous
+opening, up to 24 hours back. Press **Shift+T** to see the last 24 hours
+immediately. Use **Tab** to switch views, `r` to refresh and `q` to quit
+from a top-level view.
 
-Run `cargo run`. Tab and Shift+Tab cycle through Activity, Jobs and Resources.
-Press r to refresh and q to quit from a top-level tab.
+**What you can see depends on your site.** The login node needs `squeue`
+and `scontrol`. History uses `sacct`, and QoS discovery uses `sacctmgr`.
+Slurm versions and permissions vary. Live jobs remain accessible without
+accounting. Log previews need readable files and a known path, which may
+be unavailable after Slurm purges an old job.
 
-## Navigation
+See the [user guide](docs/usage.md) for refresh settings, local state,
+mouse and keyboard controls, log search and how to interpret resource limits.
 
-Click the top tabs or the shortcut labels along the bottom. In Activity, click
-a time window or event filter, a highlight to expand it, or an event to open
-its job. In Jobs, click a row to select it. Click stdout/stderr or Pretty/Raw
-in the log header to switch streams or rendering modes.
+## License
 
-The mouse wheel acts like PageUp/PageDown in the focused view, including inside
-tmux when it forwards mouse events. SlurmLens releases mouse capture on exit.
-Use `j` and `k` to move one row or type a count first, e.g. `5j` down five rows
-or `12k` up twelve. Esc cancels a pending count. Digits in a filter or log
-search remain ordinary text.
-
-## Activity
-
-Activity opens first unless `show_gpu = true` selects Resources. The first
-successful queue and accounting snapshots establish a baseline. Later launches
-show events since the previous successful opening. Refreshes keep the current
-comparison point fixed. Press **Shift+C** in Activity to refresh both sources
-and start a new comparison. If a query fails the previous baseline stays in place.
-
-- Press **t** to cycle through Since last visit, 1h, 6h, 12h and 24h.
-  **Shift+T** cycles backwards, so it opens the last 24 hours directly
-  from the default view. Both the event list and Highlights use the selected
-  window. Switching windows keeps the event filter and saved visit intact.
-  The red tab count always tracks failures since the previous visit.
-  Shift+C returns to the default window after a successful reset.
-- Use ←/→ or h/l to filter by event and ↑/↓ or j/k to select a row. Esc
-  clears the event filter.
-- Enter opens the corresponding job and its log preview. Press d for details.
-  Esc from the job list returns to Activity and restores the previous Jobs filter.
-- Submitted, Started, Completed, Failed and Cancelled count events. One job
-  can contribute several rows. Estimated start times are excluded. The state
-  column shows the latest known status. ACCOUNTING means the job left the
-  queue and its outcome is still unknown.
-- Event times use the login node's current UTC offset. Refresh clocks use
-  local time. History is limited to the last 24 hours. Earlier baselines show
-  partial coverage. Late accounting records retain their actual end time.
-  Requeued jobs may have a new submit time. Only runs visible in the current
-  Slurm queries can be tracked.
-
-Visit records live in `$XDG_STATE_HOME/slurmlens/visits.toml` or
-`~/.local/state/slurmlens/visits.toml`. Each SSH host, cluster, remote user
-and job prefix has its own comparison point. Records contain job IDs, states
-and times. Log contents stay out of this file. Deleting it resets visit history.
-If storage is unavailable, Activity works within the current session.
-
-### Highlights
-
-Activity summarizes repeated events above the timeline. Each row covers at
-least two distinct job IDs with the same name and event type in the current
-comparison window. Failures also match by Slurm state and exit code. Timeouts
-match by time limit as well. Matching names alone do not establish retries or
-a shared experiment.
-
-Press **s** to focus Highlights, ↑/↓ to select a group and Enter to list its
-events. Enter on an event opens the job. Esc steps back through the views.
-The summary shows up to three groups initially, with failures first. In All,
-a grouped outcome takes precedence over submission and start summaries for
-the same name. Use ←/→ to see those summaries separately. The event counts
-and timeline still include individual events.
-
-## Jobs
-
-Use ↑/↓ to select a job, `e` to switch between stdout and
-stderr, `r` to refresh, and `q` to quit.
-
-Press `p` in the log preview or reader to toggle Pretty and Raw. Pretty preserves
-ANSI colors, dims timestamps and highlights level labels, exceptions and progress.
-It shows the last update of common single-line progress bars and expands tabs to
-four spaces. Raw shows control characters as escapes, including overwritten
-progress updates. Neither mode runs terminal commands. A snapshot can start
-mid-sequence, so complex terminal layouts may not be reproduced exactly.
-
-Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
-PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
-arrive. Press g to jump to the top, G to resume at the latest output, and
-Esc or q to return to the same row.
-
-Press d to switch the Logs panel to job details. Use ↑/↓ in the list to
-compare jobs and PageUp/PageDown to scroll details. Press d or Esc to return
-to logs. In the expanded reader, d preserves your reading position.
-
-In the expanded reader, press `w` to toggle wrapping. With wrapping off, use
-←/→ to pan horizontally. A clipped preview ends with an ellipsis.
-
-Press `/` in the reader to freeze the displayed snapshot and search its visible
-text, including lines outside the viewport. Matching is literal and case-sensitive.
-Press Enter to finish typing, then `n` or `N` to cycle through matches. Esc closes
-search and keeps the reading position. Press `G` to resume following the latest
-snapshot. Search never downloads older output.
-
-Details show requested GPUs, CPUs and memory for pending jobs and allocated
-resources for running and historical jobs. A dash means the value is unknown.
-The panel also shows the partition, timing, working directory and available
-stdout and stderr paths.
-
-Active jobs appear first. History loads separately and is sorted by end time.
-ACCOUNTING means the selected job left the queue before its final state arrived.
-Failed jobs open stderr by default. SlurmLens remembers resolved paths during
-the session. Older jobs may have no log path available from the controller.
-
-Press / to filter locally by job ID, name, state or node. Matching ignores
-case. Enter applies the filter, Esc cancels editing, and Esc in the list
-clears the applied filter.
-
-## Resources
-
-Press g in the job list to open Resources directly. Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
-Esc returns to Jobs. Your filter, selection and paused log stay in place.
-
-- **My jobs** separates allocations from pending requests. It uses the configured
-  job name prefix. The temporary / filter only affects Jobs.
-- **GPUs by partition** shows unallocated GPUs over configured capacity in UP
-  partitions. Longer bars indicate more free capacity. Only IDLE and eligible
-  MIXED nodes contribute free GPUs. A node may appear in multiple partitions.
-  Reservations and scheduling policies can still prevent a job from starting.
-- **QoS** bars show the fraction of each configured per-user limit in use.
-  Active counts active jobs and Submit includes pending jobs. The totals cover
-  the remote login across all accounts and job prefixes. Amber indicates at
-  least 80% and red indicates a reached limit. A dash means no generic limit
-  was listed, a question mark means unavailable, and None marks a zero limit.
-  When space permits, the Account column shows associations, with @partition
-  for partition-specific entries and * for the default QoS. Association alone
-  does not guarantee eligibility or capture every site or shared limit.
-
-The first visit queries Slurm account associations and QoS definitions with
-sacctmgr. Successful discovery is cached for this session. Restart to pick up
-policy changes. Missing accounting access leaves the other panels usable.
-Queue usage follows refresh_interval. Partition polling stops on leaving
-Resources. Press r to refresh live data and retry failed account discovery.
+[MIT](LICENSE)

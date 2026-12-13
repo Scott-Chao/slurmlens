@@ -2,6 +2,12 @@
 name = "slurmlens"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A read-only terminal dashboard for Slurm job activity, logs and GPU allocations over SSH"
+readme = "README.md"
+keywords = ["slurm", "hpc", "tui", "gpu", "ssh"]
+categories = ["command-line-utilities"]
+include = ["/src/**", "/Cargo.lock", "/LICENSE", "/README.md", "/docs/**"]
 
 [dependencies]
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
