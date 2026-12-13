@@ -35,15 +35,15 @@ since you last looked, which failures share a symptom, and what to inspect first
 
 ## Try it offline
 
-From the source tree, with a recent stable Rust toolchain:
+[Install a binary](#install) and run `slurmlens --demo`, or try it directly
+from the source tree with a recent stable Rust toolchain:
 
 ```sh
 cargo run --locked -- --demo
 ```
 
-Already installed? Run `slurmlens --demo`. The demo uses synthetic data,
-skips SSH and configuration, and leaves visit history untouched. Restart
-it to get the same snapshot.
+The demo uses synthetic data, skips SSH and configuration, and leaves
+visit history untouched. Restart it to get the same snapshot.
 
 1. **Activity** · Press `s` to select the 12 failures with exit code `1:0`.
    Press **Enter** to see the individual tasks.
@@ -68,7 +68,29 @@ it to get the same snapshot.
 
 </details>
 
-## Install from source
+## Install
+
+### Linux binary
+
+For x86-64 Linux with glibc 2.39 or newer (including Ubuntu 24.04 in WSL2), look for
+the `.tar.gz` archive and `SHA256SUMS` in **GitHub Releases**. If no
+matching build is available, [build from source](#from-source). Run these
+commands in the download directory, substituting the release tag:
+
+```sh
+version=v0.1.0
+name="slurmlens-$version-x86_64-unknown-linux-gnu"
+sha256sum -c SHA256SUMS &&
+  tar -xzf "$name.tar.gz" &&
+  install -Dm755 "$name/slurmlens" "$HOME/.local/bin/slurmlens" &&
+  "$HOME/.local/bin/slurmlens" --demo
+```
+
+Add `~/.local/bin` to your `PATH` to run `slurmlens` by name. The Linux
+archive targets Ubuntu 24.04. If your system reports a missing glibc
+version, build locally instead.
+
+### From source
 
 On Linux, including Linux inside WSL2, run this from the source tree:
 
