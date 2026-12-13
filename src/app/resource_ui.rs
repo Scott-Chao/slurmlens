@@ -340,7 +340,14 @@ fn qos(res: &Resources, queue: &Refresh, width: usize) -> Panel {
 
 /// Place personal usage and capacity side by side when space permits, then clamp scrolling to
 /// the measured page.
-pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, res: &mut Resources, queue: &Refresh) {
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    footer: Rect,
+    res: &mut Resources,
+    queue: &Refresh,
+    targets: &mut super::mouse::Targets,
+) {
     if area.width < 5 || area.height == 0 {
         return;
     }
@@ -430,19 +437,17 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, res: &mut Resources, qu
         frame.render_widget(body.block(block.borders(borders)).scroll((scroll, 0)), rect);
     }
     let mut help = Line::default();
-    for (key, label) in [
-        ("Esc", "Jobs"),
-        ("↑↓", "scroll"),
-        ("r", "refresh"),
-        ("q", "quit"),
-        ("PgUp/Dn", "page"),
-    ] {
-        if help.width() + key.chars().count() + label.len() + 3 > footer.width as usize {
-            break;
-        }
-        help.push_span(format!(" {key}").fg(BLUE).bold());
-        help.push_span(format!(" {label} ").fg(MUTED));
-    }
+    targets.hints(
+        footer,
+        &mut help,
+        &[
+            ("Esc", "Jobs"),
+            ("↑↓", "scroll"),
+            ("r", "refresh"),
+            ("q", "quit"),
+            ("PgUp/Dn", "page"),
+        ],
+    );
     if res.bottom > 0 && help.width() + 12 < footer.width as usize {
         help.push_span(format!("  {}/{}", res.offset + 1, res.bottom + 1).fg(MUTED));
     }
@@ -540,7 +545,7 @@ fn short_viewports_can_scroll_to_unavailable_accounting() {
         .draw(|f| super::ui::draw(f, "host", &mut app))
         .unwrap();
     assert!(app.resources.bottom > 0);
-    app.resources.key(KeyCode::End);
+    app.resources.key(KeyCode::End, 1);
     terminal
         .draw(|f| super::ui::draw(f, "host", &mut app))
         .unwrap();

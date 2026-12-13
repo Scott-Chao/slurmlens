@@ -3,6 +3,7 @@
 mod activity_ui;
 mod demo;
 mod input;
+mod mouse;
 mod polling;
 mod reader;
 mod resource_ui;
@@ -48,14 +49,14 @@ struct Reader {
 
 impl Reader {
     /// Move by lines or pages. Reaching the bottom resumes following the newest snapshot.
-    fn scroll(&mut self, key: KeyCode, latest: &str) {
+    fn scroll(&mut self, key: KeyCode, latest: &str, count: u16) {
         let offset = self
             .paused
             .as_ref()
             .map_or(self.bottom, |(top, _)| (*top).min(self.bottom));
         let top = match key {
-            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => offset + 1,
+            KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(usize::from(count)),
+            KeyCode::Down | KeyCode::Char('j') => offset + usize::from(count),
             KeyCode::PageUp => offset.saturating_sub(self.page),
             KeyCode::PageDown => offset + self.page,
             KeyCode::Home | KeyCode::Char('g') => 0,
@@ -95,6 +96,7 @@ struct JobsPosition {
 #[derive(Default)]
 pub(super) struct App {
     tab: Tab,
+    targets: mouse::Targets,
     // Queue and accounting snapshots are independent. Only jobs is filtered for display.
     live: Vec<Job>,
     recent: Vec<Job>,
@@ -106,6 +108,10 @@ pub(super) struct App {
     /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
     paths: HashMap<(String, bool), String>,
     table: TableState,
+    /// Visible rows of the focused list, excluding borders and the column header.
+    list_page: u16,
+    /// Pending Vim-style decimal prefix. Applied in a single selection change.
+    count: u16,
     queue: Refresh,
     stderr: bool,
     preview: String,
@@ -364,14 +370,14 @@ impl App {
     }
 
     /// Clamp navigation to the wrapped lines measured by the details renderer.
-    fn scroll_details(&mut self, key: KeyCode) {
+    fn scroll_details(&mut self, key: KeyCode, count: u16) {
         let Some(view) = &mut self.details else {
             return;
         };
         match key {
-            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(count),
             KeyCode::Down | KeyCode::Char('j') => {
-                view.scroll = view.scroll.saturating_add(1).min(view.bottom)
+                view.scroll = view.scroll.saturating_add(count).min(view.bottom)
             }
             KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(view.page),
             KeyCode::PageDown => {

@@ -44,6 +44,19 @@ SlurmLens reuses a private OpenSSH connection and closes it on exit.
 Run `cargo run`. Tab and Shift+Tab cycle through Activity, Jobs and Resources.
 Press r to refresh and q to quit from a top-level tab.
 
+## Navigation
+
+Click the top tabs or the shortcut labels along the bottom. In Activity, click
+a time window or event filter, a highlight to expand it, or an event to open
+its job. In Jobs, click a row to select it. Click stdout/stderr or Pretty/Raw
+in the log header to switch streams or rendering modes.
+
+The mouse wheel acts like PageUp/PageDown in the focused view, including inside
+tmux when it forwards mouse events. SlurmLens releases mouse capture on exit.
+Use `j` and `k` to move one row or type a count first, e.g. `5j` down five rows
+or `12k` up twelve. Esc cancels a pending count. Digits in a filter or log
+search remain ordinary text.
+
 ## Activity
 
 Activity opens first unless `show_gpu = true` selects Resources. The first

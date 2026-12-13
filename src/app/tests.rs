@@ -45,12 +45,12 @@ fn scroll_freezes_the_snapshot_until_end() {
         bottom: 9,
         ..Default::default()
     };
-    reader.scroll(KeyCode::PageUp, "original");
-    reader.scroll(KeyCode::Up, "new");
+    reader.scroll(KeyCode::PageUp, "original", 1);
+    reader.scroll(KeyCode::Up, "new", 1);
     assert_eq!(reader.paused, Some((3, "original".into())));
-    reader.scroll(KeyCode::Char('g'), "new");
+    reader.scroll(KeyCode::Char('g'), "new", 1);
     assert_eq!(reader.paused.as_ref().unwrap().0, 0);
-    reader.scroll(KeyCode::Char('G'), "new");
+    reader.scroll(KeyCode::Char('G'), "new", 1);
     assert!(reader.paused.is_none());
 }
 
@@ -265,4 +265,76 @@ fn demo_array_filter_and_resource_usage_are_independent() {
     assert_eq!(res.usage.pending.gpu, 8);
     assert_eq!(res.nodes.summary.partitions["h100"].free, 2);
     assert_eq!(res.catalog.as_ref().unwrap().limits.len(), 3);
+}
+
+#[test]
+fn page_keys_shift_the_table_and_counts_move_only_the_selection() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::demo();
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    for tab in [Tab::Activity, Tab::Jobs] {
+        app.show_tab(tab);
+        terminal
+            .draw(|f| super::ui::draw(f, "DEMO", &mut app))
+            .unwrap();
+        let table = |app: &App| {
+            if tab == Tab::Activity {
+                app.activity.table
+            } else {
+                app.table
+            }
+        };
+        let page = usize::from(app.list_page);
+        assert!(page > 5);
+        demo_key(&mut app, KeyCode::PageDown);
+        terminal
+            .draw(|f| super::ui::draw(f, "DEMO", &mut app))
+            .unwrap();
+        assert_eq!(table(&app).offset(), page);
+        assert_eq!(table(&app).selected(), Some(page));
+        demo_key(&mut app, KeyCode::PageUp);
+        assert_eq!(table(&app).offset(), 0);
+        for c in "12j5k".chars() {
+            demo_key(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(table(&app).selected(), Some(7));
+    }
+}
+
+#[test]
+fn counts_cancel_clamp_and_do_not_consume_search_text() {
+    use KeyCode::*;
+    let mut app = App::demo();
+    demo_key(&mut app, Tab);
+    for c in "99999999999j".chars() {
+        demo_key(&mut app, Char(c));
+    }
+    assert_eq!(app.table.selected(), Some(app.jobs.len() - 1));
+    demo_key(&mut app, Char('5'));
+    demo_key(&mut app, Esc);
+    demo_key(&mut app, Char('k'));
+    assert_eq!(app.table.selected(), Some(app.jobs.len() - 2));
+    for c in "/84231_1".chars() {
+        demo_key(&mut app, Char(c));
+    }
+    assert_eq!(app.filter, "84231_1");
+    assert_eq!(app.count, 0);
+    demo_key(&mut app, Esc);
+    demo_key(&mut app, Enter);
+    for c in "/5j".chars() {
+        demo_key(&mut app, Char(c));
+    }
+    assert_eq!(app.count, 0);
+    assert!(
+        app.reader
+            .as_ref()
+            .unwrap()
+            .view
+            .find
+            .as_ref()
+            .unwrap()
+            .prompt()
+            .to_string()
+            .contains("/5j")
+    );
 }

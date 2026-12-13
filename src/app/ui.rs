@@ -1,9 +1,10 @@
 //! Shared dashboard layout and Jobs panels. Activity and Resources draw their own content.
 
-use super::{App, Tab};
+use super::{App, Tab, mouse::Action};
 use crate::{slurm::Job, theme::*};
 use ratatui::{
     Frame,
+    crossterm::event::KeyCode,
     layout::{Constraint::*, Layout, Rect},
     style::{Color, Style, Stylize},
     text::Line,
@@ -12,6 +13,7 @@ use ratatui::{
 
 /// Render shared status and tabs, then give the active page the remaining viewport.
 pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
+    app.targets.clear();
     let area = frame.area();
     frame
         .buffer_mut()
@@ -27,18 +29,26 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
         }
     };
     let failures = app.activity.new_failures;
-    let mut tabs_line = Line::from(vec![
-        " ".into(),
-        tab(" Activity ", app.tab == Tab::Activity),
-    ]);
-    if failures > 0 {
-        tabs_line.push_span(format!("({failures}) ").fg(RED).bold());
+    let mut tabs_line = Line::from(" ");
+    for (page, label, gap) in [
+        (Tab::Activity, " Activity ", " "),
+        (Tab::Jobs, " Jobs ", "  "),
+        (Tab::Resources, " Resources ", ""),
+    ] {
+        let x = tabs_line.width();
+        tabs_line.push_span(tab(label, app.tab == page));
+        if page == Tab::Activity && failures > 0 {
+            tabs_line.push_span(format!("({failures}) ").fg(RED).bold());
+        }
+        app.targets
+            .add(tabs, x, tabs_line.width() - x, Action::Tab(page));
+        tabs_line.push_span(gap);
     }
-    tabs_line.push_span(" ");
-    tabs_line.push_span(tab(" Jobs ", app.tab == Tab::Jobs));
-    tabs_line.push_span("  ");
-    tabs_line.push_span(tab(" Resources ", app.tab == Tab::Resources));
+    if app.count > 0 {
+        tabs_line.push_span(format!("   {}", app.count).fg(MUTED));
+    }
     frame.render_widget(tabs_line, tabs);
+    app.list_page = 1;
     match app.tab {
         Tab::Activity => return super::activity_ui::draw(frame, content, footer, app),
         Tab::Resources => {
@@ -48,6 +58,7 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
                 footer,
                 &mut app.resources,
                 &app.queue,
+                &mut app.targets,
             );
         }
         Tab::Jobs => {}
@@ -165,6 +176,15 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
         .fg(BLUE)
         .bold(),
     );
+    if app.inspection.is_some() {
+        let border = usize::from(frame.area().height >= 18);
+        app.targets.add(
+            area,
+            border + " Jobs · ".chars().count(),
+            "Esc to Activity".len(),
+            Action::Tab(Tab::Activity),
+        );
+    }
     if !app.filter.is_empty() {
         title.push_span(format!(" /{} ", app.filter).fg(AMBER));
     }
@@ -173,7 +193,9 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
         block = block.title(Line::from(index.fg(MUTED)).right_aligned());
     }
     block = block.title(title);
-    let width = block.inner(area).width;
+    let inner = block.inner(area);
+    app.list_page = inner.height.saturating_sub(1).max(1);
+    let width = inner.width;
     let mut widths = vec![Length(if width < 54 { 9 } else { 11 }), Fill(1), Length(13)];
     if width >= 55 {
         widths.push(Length(11));
@@ -229,6 +251,9 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
         .highlight_symbol("› ".fg(BLUE).bold())
         .row_highlight_style(Style::new().bg(SELECTED).bold());
     frame.render_stateful_widget(table, area, &mut app.table);
+    let [_, rows] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
+    app.targets
+        .rows(rows, app.table.offset(), app.jobs.len(), Action::Job);
 }
 
 fn known(value: &str) -> &str {
@@ -425,7 +450,9 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
 /// Display the latest tail or the frozen reader snapshot. Update scrolling bounds using
 /// rendered lines.
 fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
-    let Some(job) = app.selected() else { return };
+    let Some(job) = app.table.selected().and_then(|i| app.jobs.get(i)) else {
+        return;
+    };
     let stream = if job.state == "PENDING" {
         "pending"
     } else if app.stderr {
@@ -435,14 +462,17 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let paused = app.reader.as_ref().is_some_and(|r| r.paused.is_some());
     let mut right = Line::from(format!(" {stream} ").fg(if app.stderr { AMBER } else { TEXT }));
+    let mode_start = right.width();
     right.push_span(if app.raw_log {
         " · Raw".fg(MUTED)
     } else {
         " · Pretty".fg(MUTED)
     });
+    let wrap_start = right.width();
     if app.reader.as_ref().is_some_and(|r| r.view.no_wrap) {
         right.push_span(" · No wrap".fg(MUTED));
     }
+    let pause_start = right.width();
     if paused {
         right.push_span(" PAUSED ".fg(AMBER).bold());
     } else if !app.log.updated.is_empty() && area.width >= 55 {
@@ -461,7 +491,47 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         };
         block = block.title(format!(" {title} ").fg(BLUE).bold());
     }
+    let controls = |targets: &mut super::mouse::Targets, rect: Rect| {
+        let enabled = app.search.is_none()
+            && !app
+                .reader
+                .as_ref()
+                .is_some_and(|r| r.view.find.as_ref().is_some_and(|f| f.editing));
+        if !enabled {
+            return;
+        }
+        if job.state != "PENDING" {
+            targets.add(rect, 0, mode_start, Action::Key(KeyCode::Char('e')));
+        }
+        targets.add(
+            rect,
+            mode_start,
+            wrap_start - mode_start,
+            Action::Key(KeyCode::Char('p')),
+        );
+        if pause_start > wrap_start {
+            targets.add(
+                rect,
+                wrap_start,
+                pause_start - wrap_start,
+                Action::Key(KeyCode::Char('w')),
+            );
+        }
+        if paused {
+            targets.add(
+                rect,
+                pause_start,
+                " PAUSED ".len(),
+                Action::Key(KeyCode::Char('G')),
+            );
+        }
+    };
     if !detailed && area.width as usize > job.id.len() + right.width() + 5 {
+        let width = right.width() as u16;
+        let x = area.right() - u16::from(frame.area().height >= 18) - width;
+        if area.height > 0 {
+            controls(&mut app.targets, Rect::new(x, area.y, width, 1));
+        }
         block = block.title(right.clone().right_aligned());
     }
     let mut body = block.inner(area);
@@ -470,6 +540,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         let [left, end] = Layout::horizontal([Fill(1), Length(right.width() as u16)])
             .areas(Rect::new(body.x, body.y, body.width, 1));
         frame.render_widget(Line::from(meta), left);
+        controls(&mut app.targets, end);
         frame.render_widget(right, end);
         body.y += 1;
         body.height = body.height.saturating_sub(1);
@@ -521,16 +592,25 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// Prioritize shortcuts for the focused panel and fit hints to the available columns.
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.details.is_none()
         && let Some(find) = app.reader.as_ref().and_then(|r| r.view.find.as_ref())
     {
-        frame.render_widget(find.prompt(), area);
+        let mut prompt = find.prompt();
+        let keys = if find.editing {
+            [("Enter", "apply"), ("Esc", "cancel")]
+        } else {
+            [("n/N", "jump"), ("Esc", "close")]
+        };
+        app.targets.hints(area, &mut prompt, &keys);
+        frame.render_widget(prompt, area);
         return;
     }
     if app.search.is_some() {
-        let input = format!(" /{}▏  Enter apply   Esc cancel", app.filter);
-        frame.render_widget(Line::from(input).fg(AMBER), area);
+        let mut line = Line::from(format!(" /{}▏ ", app.filter).fg(AMBER));
+        app.targets
+            .hints(area, &mut line, &[("Enter", "apply"), ("Esc", "cancel")]);
+        frame.render_widget(line, area);
         return;
     }
     let keys: &[_] = if app.details.is_some() && app.reader.is_none() {
@@ -578,14 +658,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         ]
     };
     let mut help = Line::default();
-    for (key, label) in keys {
-        let hint = format!(" {label} ");
-        if help.width() + key.chars().count() + hint.len() + 2 > area.width as usize {
-            break;
-        }
-        help.push_span(format!(" {key}").fg(BLUE).bold());
-        help.push_span(hint.fg(MUTED));
-    }
+    app.targets.hints(area, &mut help, keys);
     frame.render_widget(help, area);
 }
 
@@ -656,7 +729,7 @@ fn details_scroll_independently_and_return_to_paused_log() {
         crate::slurm::Details::controller("JobState=RUNNING\n TRES=cpu=4,gres/gpu=2,mem=16G");
     let mut terminal = Terminal::new(TestBackend::new(42, 13)).unwrap();
     terminal.draw(|f| draw(f, "lab", &mut app)).unwrap();
-    app.scroll_details(KeyCode::End);
+    app.scroll_details(KeyCode::End, 1);
     terminal.draw(|f| draw(f, "lab", &mut app)).unwrap();
     let text: String = terminal
         .backend()

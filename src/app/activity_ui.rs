@@ -1,6 +1,6 @@
 //! Render the comparison window, highlights and event evidence from a single Activity snapshot.
 
-use super::App;
+use super::{App, mouse::Action};
 use crate::{
     activity::{KINDS, Kind, WINDOWS},
     slurm,
@@ -175,15 +175,35 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
             );
         }
     }
+    // Only the top portion of the status block survives on short terminals.
+    let limit = area.height.saturating_sub(3);
+    let status_row = |lines: &[Line<'_>]| {
+        let offset = Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(area.width);
+        area.rows()
+            .take(limit as usize)
+            .nth(offset)
+            .unwrap_or_default()
+    };
     let mut status = vec![info];
     if a.baseline.is_some() {
         let mut windows = Line::from(" t/T ".fg(BLUE).bold());
+        let mut row = status_row(&status);
+        app.targets.shortcut(row, 1, 3, "t/T");
         for hours in WINDOWS {
             let label = match hours {
                 None if width >= 44 => " Since last visit ".to_owned(),
                 None => " Visit ".to_owned(),
                 Some(h) => format!(" {h}h "),
             };
+            if windows.width() + label.len() > width {
+                status.push(windows);
+                windows = Line::from(" ");
+                row = status_row(&status);
+            }
+            app.targets
+                .add(row, windows.width(), label.len(), Action::Window(hours));
             windows.push_span(if a.hours == hours {
                 label.bg(SELECTED).fg(BLUE).bold()
             } else {
@@ -205,6 +225,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         && (a.hours.is_some() || !a.first || !a.counts.is_empty() || a.filter.is_some())
     {
         let mut filters = Line::from(" ");
+        let mut row = status_row(&status);
         let all: usize = a.counts.values().sum();
         for kind in std::iter::once(None).chain(KINDS.map(Some)) {
             let (name, n, c) = if let Some(k) = kind {
@@ -216,7 +237,10 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
             if filters.width() + label.len() > width {
                 status.push(filters);
                 filters = Line::from(" ");
+                row = status_row(&status);
             }
+            app.targets
+                .add(row, filters.width(), label.len(), Action::Filter(kind));
             if kind == a.filter {
                 filters.push_span(label.bg(SELECTED).fg(c).bold());
             } else {
@@ -244,8 +268,28 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         0
     };
     let [highlights_area, body] = Layout::vertical([Length(summary_height), Fill(1)]).areas(body);
+    app.list_page = if groups.focused {
+        highlights_area.height.saturating_sub(2)
+    } else {
+        body.height.saturating_sub(3)
+    }
+    .max(1);
     if summary_height > 0 {
         highlights(frame, highlights_area, groups, offset);
+        let rows = highlights_area.inner(ratatui::layout::Margin::new(1, 1));
+        let first = if groups.focused {
+            groups.table.offset()
+        } else {
+            0
+        };
+        app.targets
+            .rows(rows, first, groups.groups.len(), Action::Group);
+        app.targets.add(
+            highlights_area,
+            0,
+            width,
+            Action::Key(ratatui::crossterm::event::KeyCode::Char('s')),
+        );
     }
     let title = if let Some(group) = groups.selected().filter(|_| groups.opened) {
         let mut title = format!(" {} {} ", group.members.len(), group_label(&group.key));
@@ -339,6 +383,14 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         }
         frame.render_stateful_widget(table, body, &mut state);
         a.table = state;
+        let inner = body.inner(ratatui::layout::Margin::new(1, 1));
+        let [_, rows] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
+        app.targets.rows(
+            rows,
+            state.offset(),
+            a.visible_events().len(),
+            Action::Event,
+        );
     }
     let mut hints = Line::default();
     if !a.highlights.focused && a.selected().is_some_and(|e| e.late) {
@@ -373,16 +425,12 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
             ("q", "quit"),
         ]
     };
-    for &(key, label) in keys {
-        if key == "s" && a.highlights.groups.is_empty() {
-            continue;
-        }
-        if hints.width() + key.chars().count() + label.len() + 3 > width {
-            break;
-        }
-        hints.push_span(format!(" {key}").fg(BLUE).bold());
-        hints.push_span(format!(" {label} ").fg(MUTED));
-    }
+    let keys = if keys[0].0 == "s" && a.highlights.groups.is_empty() {
+        &keys[1..]
+    } else {
+        keys
+    };
+    app.targets.hints(footer, &mut hints, keys);
     frame.render_widget(hints, footer);
 }
 
@@ -424,10 +472,10 @@ fn activity_filters_and_opens_the_exact_failed_task() {
         assert!(text.contains("Activity") && text.contains("Failed 1") && text.contains("2_1"));
         assert!(!text.contains("Highlights"));
     }
-    app.activity_key(KeyCode::Left);
-    app.activity_key(KeyCode::Left);
+    assert!(app.handle_key(KeyCode::Left.into()).is_continue());
+    assert!(app.handle_key(KeyCode::Left.into()).is_continue());
     assert_eq!(app.activity.filter, Some(Kind::Failed));
-    app.activity_key(KeyCode::Enter);
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
     assert!(app.tab == super::Tab::Jobs && app.stderr);
     assert_eq!(app.selected().unwrap().id, "2_1");
     app.show_tab(super::Tab::Activity);
@@ -479,15 +527,15 @@ fn drill_into_repeated_failures_and_keep_selection_across_refresh() {
 
     assert!(all.contains("2 Failed") && all.contains("exit 1:0") && all.contains("limit 01:00:00"));
     assert_eq!(app.activity.highlights.groups.len(), 3);
-    app.activity_key(KeyCode::Char('s'));
+    assert!(app.handle_key(KeyCode::Char('s').into()).is_continue());
     let narrow = render(&mut app, 48, 13);
 
     assert!(narrow.contains("Highlights") && narrow.contains("probe-score"));
-    app.activity_key(KeyCode::Enter);
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
     let group = render(&mut app, 80, 16);
     assert!(group.contains("exit 1:0"));
     assert!(group.contains("2_1") && group.contains("2_2") && !group.contains("2_3"));
-    app.activity_key(KeyCode::Down);
+    assert!(app.handle_key(KeyCode::Down.into()).is_continue());
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
     app.recent.extend(slurm::history(
         "2_4|FAILED|2|n|1797092000|1:0|gpu|1797090001|1797090003|1||/work|probe-score",
@@ -496,16 +544,16 @@ fn drill_into_repeated_failures_and_keep_selection_across_refresh() {
     app.activity.update(&app.live, &app.recent, None);
     assert_eq!(app.activity.visible_events().count(), 3);
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
-    app.activity_key(KeyCode::Enter);
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
     assert!(app.stderr && app.tab == super::Tab::Jobs);
     assert_eq!(app.selected().unwrap().id, "2_1");
     app.show_tab(super::Tab::Activity);
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
-    app.activity_key(KeyCode::Esc);
+    assert!(app.handle_key(KeyCode::Esc.into()).is_continue());
     assert!(app.activity.highlights.focused);
-    app.activity_key(KeyCode::Esc);
+    assert!(app.handle_key(KeyCode::Esc.into()).is_continue());
     assert_eq!(app.activity.selected().unwrap().id, "2_1");
-    app.activity_key(KeyCode::Right);
+    assert!(app.handle_key(KeyCode::Right.into()).is_continue());
     assert_eq!(app.activity.filter, Some(Kind::Submitted));
     assert_eq!(app.activity.highlights.groups.len(), 1);
 }

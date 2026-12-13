@@ -38,7 +38,7 @@ pub(super) struct Viewport {
 
 #[derive(Default)]
 pub(super) struct Find {
-    editing: bool,
+    pub(super) editing: bool,
     query: String,
     hits: Vec<Range<usize>>,
     current: usize,
@@ -49,16 +49,15 @@ impl Find {
     pub(super) fn prompt(&self) -> Line<'_> {
         let count = self.hits.len();
         let n = if count == 0 { 0 } else { self.current + 1 };
-        let hint = if self.editing {
-            "▏  Enter apply  Esc cancel"
-        } else {
-            "  n/N jump  Esc close"
-        };
         Line::from(vec![
             format!(" {n}/{count}  ").fg(BLUE),
             "/".into(),
             self.query.as_str().into(),
-            hint.fg(MUTED),
+            if self.editing {
+                "▏ ".fg(MUTED)
+            } else {
+                " ".into()
+            },
         ])
     }
 

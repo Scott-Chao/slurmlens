@@ -211,11 +211,11 @@ impl Usage {
 
 impl Resources {
     /// Scroll the resource panels within the bounds computed during the last draw.
-    pub fn key(&mut self, key: ratatui::crossterm::event::KeyCode) {
+    pub fn key(&mut self, key: ratatui::crossterm::event::KeyCode, count: u16) {
         use ratatui::crossterm::event::KeyCode::*;
         self.offset = match key {
-            Up | Char('k') => self.offset.saturating_sub(1),
-            Down | Char('j') => self.offset.saturating_add(1),
+            Up | Char('k') => self.offset.saturating_sub(count),
+            Down | Char('j') => self.offset.saturating_add(count),
             PageUp => self.offset.saturating_sub(self.page),
             PageDown => self.offset.saturating_add(self.page),
             Home => 0,

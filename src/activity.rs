@@ -161,14 +161,23 @@ impl Activity {
             Some(Cancelled),
         ];
         let i = options.iter().position(|k| *k == self.filter).unwrap_or(0);
-        self.filter = options[(i as isize + step).rem_euclid(options.len() as isize) as usize];
+        self.set_filter(options[(i as isize + step).rem_euclid(options.len() as isize) as usize]);
+    }
+
+    pub fn set_filter(&mut self, filter: Option<Kind>) {
+        self.highlights = Default::default();
+        self.filter = filter;
         self.table.select(None);
     }
 
     /// Change the time range without changing the event filter or writing a checkpoint.
     pub fn cycle_window(&mut self, step: isize) {
         let i = WINDOWS.iter().position(|h| *h == self.hours).unwrap_or(0);
-        self.hours = WINDOWS[(i as isize + step).rem_euclid(WINDOWS.len() as isize) as usize];
+        self.set_window(WINDOWS[(i as isize + step).rem_euclid(WINDOWS.len() as isize) as usize]);
+    }
+
+    pub fn set_window(&mut self, hours: Option<i64>) {
+        self.hours = hours;
         self.table = TableState::default();
         self.highlights = Default::default();
     }

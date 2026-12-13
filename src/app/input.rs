@@ -2,7 +2,24 @@
 //! over the active tab. Within Jobs, Esc closes one layer at a time.
 use super::{App, Reader, Tab};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
 use std::{ops::ControlFlow, time::Duration};
+
+/// Shift the viewport along with the selection. Moving only the cursor would
+/// scroll just one row on the first PageDown from the top of a full table.
+fn page_delta(table: &mut TableState, len: usize, height: u16, key: KeyCode) -> isize {
+    let page = usize::from(height.max(1));
+    let delta = if key == KeyCode::PageUp {
+        -(page as isize)
+    } else {
+        page as isize
+    };
+    *table.offset_mut() = table
+        .offset()
+        .saturating_add_signed(delta)
+        .min(len.saturating_sub(page));
+    delta
+}
 
 impl Tab {
     fn next(self) -> Self {
@@ -29,6 +46,14 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return ControlFlow::Break(());
         }
+        if self.search.is_some() {
+            self.edit_filter(key.code);
+            return ControlFlow::Continue(());
+        }
+        let pending = std::mem::take(&mut self.count);
+        if pending > 0 && key.code == KeyCode::Esc {
+            return ControlFlow::Continue(());
+        }
         if self.tab == Tab::Jobs
             && self.details.is_none()
             && let Some(reader) = &mut self.reader
@@ -36,35 +61,45 @@ impl App {
         {
             return ControlFlow::Continue(());
         }
+        // Text entry above owns digits. Unrelated commands discard the prefix.
+        let count = match key.code {
+            KeyCode::Char(c @ '0'..='9') if key.modifiers.is_empty() => {
+                self.count = pending
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(c as u8 - b'0'));
+                return ControlFlow::Continue(());
+            }
+            KeyCode::Char('j' | 'k') => pending.max(1),
+            _ => 1,
+        };
         match key.code {
-            code if self.search.is_some() => self.edit_filter(code),
             KeyCode::Tab => self.show_tab(self.tab.next()),
             KeyCode::BackTab => self.show_tab(self.tab.previous()),
             KeyCode::Char('q') if self.tab != Tab::Jobs => return ControlFlow::Break(()),
             code => match self.tab {
-                Tab::Activity => self.activity_key(code),
-                Tab::Resources => self.resources_key(code),
-                Tab::Jobs => return self.jobs_key(code),
+                Tab::Activity => self.activity_key(code, count),
+                Tab::Resources => self.resources_key(code, count),
+                Tab::Jobs => return self.jobs_key(code, count),
             },
         }
         ControlFlow::Continue(())
     }
 
     /// Handle page exits and immediate refreshes before passing movement keys to the panels.
-    fn resources_key(&mut self, key: KeyCode) {
+    fn resources_key(&mut self, key: KeyCode, count: u16) {
         match key {
             KeyCode::Esc | KeyCode::Char('g') => self.show_tab(Tab::Jobs),
             KeyCode::Char('r') => {
                 self.resources.refresh();
                 self.queue.request(Duration::ZERO);
             }
-            code => self.resources.key(code),
+            code => self.resources.key(code, count),
         }
     }
 
     /// Resolve overlapping shortcuts in order of focus. Details can cover either a preview or
     /// an expanded reader.
-    fn jobs_key(&mut self, key: KeyCode) -> ControlFlow<()> {
+    fn jobs_key(&mut self, key: KeyCode, count: u16) -> ControlFlow<()> {
         match key {
             KeyCode::Char('g') if self.reader.is_none() => self.show_tab(Tab::Resources),
             KeyCode::Esc | KeyCode::Char('q' | 'd') if self.details.is_some() => {
@@ -83,7 +118,7 @@ impl App {
                             | KeyCode::Char('G')
                     )) =>
             {
-                self.scroll_details(code)
+                self.scroll_details(code, count)
             }
             KeyCode::Char('d') if self.selected().is_some() => self.open_details(),
             KeyCode::Esc | KeyCode::Char('q') if self.reader.is_some() => {
@@ -101,9 +136,9 @@ impl App {
             }
             code => {
                 if let Some(reader) = &mut self.reader {
-                    reader.scroll(code, &self.preview);
+                    reader.scroll(code, &self.preview, count);
                 } else {
-                    self.jobs_list_key(code);
+                    self.jobs_list_key(code, count);
                 }
             }
         }
@@ -111,7 +146,7 @@ impl App {
     }
 
     /// Handle list navigation and search once the log reader has released keyboard focus.
-    fn jobs_list_key(&mut self, key: KeyCode) {
+    fn jobs_list_key(&mut self, key: KeyCode, count: u16) {
         match key {
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Esc if !self.filter.is_empty() => {
@@ -122,15 +157,19 @@ impl App {
                 self.details = None;
                 self.reader = Some(Reader::default());
             }
-            KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_by(-(count as isize)),
+            KeyCode::Down | KeyCode::Char('j') => self.move_by(count as isize),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let delta = page_delta(&mut self.table, self.jobs.len(), self.list_page, key);
+                self.move_by(delta);
+            }
             _ => {}
         }
     }
 
     /// Route keys between highlights and individual events. Window and filter changes reuse
     /// local snapshots. A reset requests fresh data from both sources.
-    pub(super) fn activity_key(&mut self, key: KeyCode) {
+    fn activity_key(&mut self, key: KeyCode, count: u16) {
         use KeyCode::{Char, Down, End, Enter, Esc, Home, Left, PageDown, PageUp, Right, Up};
         match key {
             Char('g') => self.show_tab(Tab::Resources),
@@ -151,10 +190,8 @@ impl App {
             Enter if self.activity.highlights.focused => self.activity.open_highlight(),
             Char('d') if self.activity.highlights.focused => {}
             Left | Right | Char('h' | 'l') | Esc => {
-                self.activity.highlights = Default::default();
                 if key == Esc {
-                    self.activity.filter = None;
-                    self.activity.table.select(None);
+                    self.activity.set_filter(None);
                 } else {
                     self.activity.cycle(if matches!(key, Left | Char('h')) {
                         -1
@@ -185,10 +222,11 @@ impl App {
                     return;
                 };
                 let next = match key {
-                    Up | Char('k') => index.saturating_sub(1),
-                    Down | Char('j') => (index + 1).min(last),
-                    PageDown => (index + 10).min(last),
-                    PageUp => index.saturating_sub(10),
+                    Up | Char('k') => index.saturating_sub(usize::from(count)),
+                    Down | Char('j') => (index + usize::from(count)).min(last),
+                    PageUp | PageDown => index
+                        .saturating_add_signed(page_delta(table, len, self.list_page, key))
+                        .min(last),
                     Home => 0,
                     End | Char('G') => last,
                     _ => return,

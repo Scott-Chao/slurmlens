@@ -14,10 +14,26 @@ mod visits;
 use app::{App, ui};
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, Event, KeyEventKind},
+    crossterm::{
+        event::{
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+            MouseButton, MouseEventKind,
+        },
+        execute,
+    },
 };
 use slurm::Connection;
 use std::io;
+
+/// Release the terminal's mouse reporting modes on every exit path, including
+/// errors from drawing or reading events. This also applies inside tmux.
+struct MouseCapture;
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
 
 /// Poll SSH results before drawing, then sleep until input arrives or the earliest timer
 /// expires. A timer wakeup alone does not require a redraw.
@@ -27,6 +43,8 @@ fn run(
     mut app: App,
     mut tick: impl FnMut(&mut App) -> bool,
 ) -> io::Result<()> {
+    let _capture = MouseCapture;
+    execute!(io::stdout(), EnableMouseCapture)?;
     let mut redraw = true;
     loop {
         if tick(&mut app) || redraw {
@@ -38,11 +56,29 @@ fn run(
             redraw = false;
             continue;
         }
+        redraw = false;
+        let key = match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if app.click(mouse.column, mouse.row).is_break() {
+                        break;
+                    }
+                    redraw = true;
+                    continue;
+                }
+                MouseEventKind::ScrollUp => KeyCode::PageUp.into(),
+                MouseEventKind::ScrollDown => KeyCode::PageDown.into(),
+                _ => continue,
+            },
+            Event::Resize(..) => {
+                redraw = true;
+                continue;
+            }
+            _ => continue,
+        };
         redraw = true;
-        if let Event::Key(key) = event::read()?
-            && key.kind != KeyEventKind::Release
-            && app.handle_key(key).is_break()
-        {
+        if app.handle_key(key).is_break() {
             break;
         }
     }
