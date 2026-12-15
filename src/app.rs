@@ -59,7 +59,7 @@ impl Reader {
             KeyCode::Down | KeyCode::Char('j') => offset + usize::from(count),
             KeyCode::PageUp => offset.saturating_sub(self.page),
             KeyCode::PageDown => offset + self.page,
-            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::Home => 0,
             KeyCode::End | KeyCode::Char('G') => self.bottom,
             _ => return,
         };
@@ -112,6 +112,7 @@ pub(super) struct App {
     list_page: u16,
     /// Pending Vim-style decimal prefix. Applied in a single selection change.
     count: u16,
+    pending_g: bool,
     queue: Refresh,
     stderr: bool,
     preview: String,
@@ -389,7 +390,7 @@ impl App {
             KeyCode::PageDown => {
                 view.scroll = view.scroll.saturating_add(view.page).min(view.bottom)
             }
-            KeyCode::Home | KeyCode::Char('g') => view.scroll = 0,
+            KeyCode::Home => view.scroll = 0,
             KeyCode::End | KeyCode::Char('G') => view.scroll = view.bottom,
             _ => {}
         }

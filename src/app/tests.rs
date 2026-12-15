@@ -48,7 +48,7 @@ fn scroll_freezes_the_snapshot_until_end() {
     reader.scroll(KeyCode::PageUp, "original", 1);
     reader.scroll(KeyCode::Up, "new", 1);
     assert_eq!(reader.paused, Some((3, "original".into())));
-    reader.scroll(KeyCode::Char('g'), "new", 1);
+    reader.scroll(KeyCode::Home, "new", 1);
     assert_eq!(reader.paused.as_ref().unwrap().0, 0);
     reader.scroll(KeyCode::Char('G'), "new", 1);
     assert!(reader.paused.is_none());
@@ -136,7 +136,7 @@ fn tab_navigation_controls_resource_polling() {
         (KeyCode::BackTab, Tab::Resources),
         (KeyCode::Tab, Tab::Activity),
         (KeyCode::Tab, Tab::Jobs),
-        (KeyCode::Char('g'), Tab::Resources),
+        (KeyCode::Tab, Tab::Resources),
         (KeyCode::Esc, Tab::Jobs),
         (KeyCode::BackTab, Tab::Activity),
     ] {
@@ -337,4 +337,106 @@ fn counts_cancel_clamp_and_do_not_consume_search_text() {
             .to_string()
             .contains("/5j")
     );
+}
+
+fn ctrl(app: &mut App, c: char) {
+    use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+    assert!(
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+            .is_continue()
+    );
+}
+
+#[test]
+fn vim_navigation_uses_visible_rows_and_keeps_g_local_to_each_tab() {
+    use KeyCode::{Char, Esc};
+    let mut app = App::demo();
+    app.list_page = 10;
+    ctrl(&mut app, 'd');
+    assert_eq!(app.activity.table.selected(), Some(5));
+    demo_key(&mut app, Char('g'));
+    assert_eq!(app.tab, Tab::Activity);
+    demo_key(&mut app, Esc);
+    assert!(!app.pending_g);
+    demo_key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'f');
+    assert_eq!(app.table.offset(), 10);
+    for (key, row) in [('L', 19), ('H', 10), ('M', 14)] {
+        demo_key(&mut app, Char(key));
+        assert_eq!(app.table.selected(), Some(row));
+    }
+    ctrl(&mut app, 'e');
+    assert_eq!(app.table.offset(), 11);
+    assert_eq!(app.table.selected(), Some(14));
+    assert!(app.details.is_none());
+    ctrl(&mut app, 'y');
+    ctrl(&mut app, 'b');
+    assert_eq!(app.table.selected(), Some(4));
+    demo_key(&mut app, Char('G'));
+    assert_eq!(app.table.selected(), Some(app.jobs.len() - 1));
+    demo_key(&mut app, Char('g'));
+    assert_eq!(app.tab, Tab::Jobs);
+    demo_key(&mut app, Char('g'));
+    assert_eq!(app.table.selected(), Some(0));
+    demo_key(&mut app, KeyCode::Tab);
+    app.resources.bottom = 20;
+    app.resources.page = 9;
+    ctrl(&mut app, 'd');
+    assert_eq!(app.resources.offset, 4);
+    for _ in 0..2 {
+        demo_key(&mut app, Char('g'));
+    }
+    assert_eq!(app.tab, Tab::Resources);
+    assert_eq!(app.resources.offset, 0);
+}
+
+#[test]
+fn vim_scrolling_targets_details_and_reader_without_triggering_plain_keys() {
+    let mut app = App::demo();
+    demo_key(&mut app, KeyCode::Tab);
+    app.details = Some(DetailView {
+        page: 9,
+        bottom: 20,
+        ..Default::default()
+    });
+    ctrl(&mut app, 'd');
+    assert_eq!(app.details.as_ref().unwrap().scroll, 4);
+    app.details = None;
+    app.reader = Some(Reader {
+        page: 8,
+        bottom: 30,
+        ..Default::default()
+    });
+    ctrl(&mut app, 'u');
+    assert_eq!(app.reader.as_ref().unwrap().paused.as_ref().unwrap().0, 26);
+    for _ in 0..2 {
+        demo_key(&mut app, KeyCode::Char('g'));
+    }
+    assert_eq!(app.reader.as_ref().unwrap().paused.as_ref().unwrap().0, 0);
+    demo_key(&mut app, KeyCode::Char('G'));
+    assert!(app.reader.as_ref().unwrap().paused.is_none());
+    for c in "/gg".chars() {
+        demo_key(&mut app, KeyCode::Char(c));
+    }
+    ctrl(&mut app, 'd');
+    assert!(!app.pending_g);
+    assert!(
+        app.reader
+            .as_ref()
+            .unwrap()
+            .view
+            .find
+            .as_ref()
+            .unwrap()
+            .prompt()
+            .to_string()
+            .contains("/gg▏")
+    );
+    demo_key(&mut app, KeyCode::Esc);
+    demo_key(&mut app, KeyCode::Esc);
+    for c in "/gg".chars() {
+        demo_key(&mut app, KeyCode::Char(c));
+    }
+    ctrl(&mut app, 'e');
+    assert_eq!(app.filter, "gg");
 }

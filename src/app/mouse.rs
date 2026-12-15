@@ -76,7 +76,7 @@ impl Targets {
             "↑↓" => (Up, Some((1, Down))),
             "←→" => (Left, Some((1, Right))),
             "PgUp/Dn" => (PageUp, Some((4, PageDown))),
-            "g/G" => (Char('g'), Some((2, Char('G')))),
+            "gg/G" => (Home, Some((3, Char('G')))),
             "n/N" => (Char('n'), Some((2, Char('N')))),
             "t/T" => (Char('t'), Some((2, Char('T')))),
             "Esc" => (Esc, None),
@@ -120,6 +120,7 @@ impl App {
             return;
         };
         self.count = 0;
+        self.pending_g = false;
         let page = if up {
             KeyCode::PageUp
         } else {
@@ -157,6 +158,7 @@ impl App {
             return ControlFlow::Continue(());
         };
         self.count = 0;
+        self.pending_g = false;
         match action {
             Action::Resume => {
                 let reader = self.reader.as_mut().unwrap_or(&mut self.preview_reader);

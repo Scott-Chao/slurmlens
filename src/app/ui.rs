@@ -47,7 +47,9 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
             .add(tabs, x, tabs_line.width() - x, Action::Tab(page));
         tabs_line.push_span(gap);
     }
-    if app.count > 0 {
+    if app.pending_g {
+        tabs_line.push_span("   g".fg(MUTED));
+    } else if app.count > 0 {
         tabs_line.push_span(format!("   {}", app.count).fg(MUTED));
     }
     frame.render_widget(tabs_line, tabs);
@@ -654,7 +656,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &mut App) {
             ("/", "find"),
             ("w", "wrap"),
             ("←→", "pan"),
-            ("g/G", "ends"),
+            ("gg/G", "ends"),
             ("Esc", "back"),
             ("d", "details"),
             ("e", "stream"),

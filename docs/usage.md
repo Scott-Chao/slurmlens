@@ -56,9 +56,21 @@ page. Logs and details move by three lines. Scroll up in the preview to freeze
 the log without changing jobs. Scroll back to the bottom or click PAUSED to
 resume. This works inside tmux when it forwards mouse events. SlurmLens
 releases mouse capture on exit.
+
 Use `j` and `k` to move one row or type a count first, e.g. `5j` down five rows
 or `12k` up twelve. Esc cancels a pending count. Digits in a filter or log
 search remain ordinary text.
+
+| Keys | Movement |
+| --- | --- |
+| `gg` / `G` or Home / End | Go to the top or bottom. In the expanded log, G resumes live output. |
+| Ctrl+u / Ctrl+d | Half a page up or down |
+| Ctrl+b / Ctrl+f | A full page up or down |
+| Ctrl+y / Ctrl+e | Scroll one line up or down, keeping the selected row if visible |
+| `H` / `M` / `L` | Select the first, middle or last visible row in a list |
+
+A single `g` waits for the second key. Esc cancels it. Use Tab or Shift+Tab
+to switch tabs. When details are open, paging and Ctrl scrolling target details.
 
 ## Activity
 
@@ -123,7 +135,7 @@ mid-sequence, so complex terminal layouts may not be reproduced exactly.
 
 Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
 PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
-arrive. Press g to jump to the top, G to resume at the latest output, and
+arrive. Press gg to jump to the top, G to resume at the latest output, and
 Esc or q to return to the same row.
 
 Press d to switch the Logs panel to job details. Use ↑/↓ in the list to
@@ -155,7 +167,7 @@ clears the applied filter.
 
 ## Resources
 
-Press g in the job list to open Resources directly. Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
+Use ↑/↓, j/k, PageUp/PageDown, Home and End to scroll.
 Esc returns to Jobs. Your filter, selection and paused log stay in place.
 
 - **My jobs** separates allocations from pending requests. It uses the configured

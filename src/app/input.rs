@@ -5,20 +5,57 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::{ops::ControlFlow, time::Duration};
 
-/// Shift the viewport along with the selection. Moving only the cursor would
-/// scroll just one row on the first PageDown from the top of a full table.
-fn page_delta(table: &mut TableState, len: usize, height: u16, key: KeyCode) -> isize {
+/// Move the viewport and cursor together for paging. Single-line Vim
+/// scrolling only moves the cursor when it would otherwise leave the screen.
+fn scroll_table(
+    table: &mut TableState,
+    len: usize,
+    height: u16,
+    delta: isize,
+    keep_cursor: bool,
+) -> isize {
     let page = usize::from(height.max(1));
-    let delta = if key == KeyCode::PageUp {
-        -(page as isize)
-    } else {
-        page as isize
-    };
-    *table.offset_mut() = table
+    let top = table
         .offset()
         .saturating_add_signed(delta)
         .min(len.saturating_sub(page));
+    *table.offset_mut() = top;
+    if keep_cursor && let Some(i) = table.selected() {
+        return i.clamp(top, top + page - 1) as isize - i as isize;
+    }
     delta
+}
+
+fn table_delta(table: &mut TableState, len: usize, height: u16, key: KeyCode, count: u16) -> isize {
+    use KeyCode::*;
+    let Some(index) = table.selected() else {
+        return 0;
+    };
+    let first = table.offset();
+    let last = (first + usize::from(height.max(1)))
+        .min(len)
+        .saturating_sub(1);
+    let target = match key {
+        Up | Char('k') => return -(count as isize),
+        Down | Char('j') => return count as isize,
+        PageUp | PageDown => {
+            let page = height.max(1) as isize;
+            return scroll_table(
+                table,
+                len,
+                height,
+                if key == PageUp { -page } else { page },
+                false,
+            );
+        }
+        Home => 0,
+        End | Char('G') => len.saturating_sub(1),
+        Char('H') => first,
+        Char('M') => (first + last) / 2,
+        Char('L') => last,
+        _ => return 0,
+    };
+    target as isize - index as isize
 }
 
 impl Tab {
@@ -42,16 +79,34 @@ impl Tab {
 impl App {
     /// Dispatch a key press and return a break only when the terminal loop should exit. Search
     /// captures ordinary shortcuts, including q.
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> ControlFlow<()> {
+    pub(crate) fn handle_key(&mut self, mut key: KeyEvent) -> ControlFlow<()> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return ControlFlow::Break(());
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control {
+            if self.search.is_none()
+                && !(self.tab == Tab::Jobs
+                    && self.details.is_none()
+                    && self
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.view.find.as_ref())
+                        .is_some_and(|f| f.editing))
+            {
+                self.count = 0;
+                self.pending_g = false;
+                self.control_scroll(key.code);
+            }
+            return ControlFlow::Continue(());
         }
         if self.search.is_some() {
             self.edit_filter(key.code);
             return ControlFlow::Continue(());
         }
         let pending = std::mem::take(&mut self.count);
-        if pending > 0 && key.code == KeyCode::Esc {
+        let pending_g = std::mem::take(&mut self.pending_g);
+        if (pending > 0 || pending_g) && key.code == KeyCode::Esc {
             return ControlFlow::Continue(());
         }
         if self.tab == Tab::Jobs
@@ -60,6 +115,13 @@ impl App {
             && reader.read_key(key.code, &self.preview)
         {
             return ControlFlow::Continue(());
+        }
+        if key.code == KeyCode::Char('g') {
+            if !pending_g {
+                self.pending_g = true;
+                return ControlFlow::Continue(());
+            }
+            key.code = KeyCode::Home;
         }
         // Text entry above owns digits. Unrelated commands discard the prefix.
         let count = match key.code {
@@ -85,10 +147,60 @@ impl App {
         ControlFlow::Continue(())
     }
 
+    fn activity_table(&mut self) -> (&mut TableState, usize) {
+        let a = &mut self.activity;
+        if a.highlights.focused {
+            (&mut a.highlights.table, a.highlights.groups.len())
+        } else {
+            let len = a.visible_events().len();
+            (&mut a.table, len)
+        }
+    }
+
+    fn control_scroll(&mut self, key: KeyCode) {
+        use KeyCode::{Char, Down, Up};
+        let line = match key {
+            Char('b' | 'u' | 'y') => Up,
+            Char('f' | 'd' | 'e') => Down,
+            _ => return,
+        };
+        let single = matches!(key, Char('y' | 'e'));
+        let rows = |height: u16| match key {
+            Char('b' | 'f') => height.max(1),
+            Char('u' | 'd') => (height / 2).max(1),
+            _ => 1,
+        };
+        let height = self.list_page;
+        let delta = rows(height) as isize * if line == Up { -1 } else { 1 };
+        match self.tab {
+            Tab::Resources => self.resources.key(line, rows(self.resources.page)),
+            Tab::Activity => {
+                let (table, len) = self.activity_table();
+                let step = scroll_table(table, len, height, delta, single);
+                if let Some(i) = table.selected() {
+                    table.select(Some(
+                        i.saturating_add_signed(step).min(len.saturating_sub(1)),
+                    ));
+                }
+            }
+            Tab::Jobs => {
+                if let Some(view) = &self.details {
+                    self.scroll_details(line, rows(view.page));
+                } else if let Some(reader) = &mut self.reader {
+                    reader.scroll(line, &self.preview, rows(reader.page as u16));
+                } else {
+                    let step =
+                        scroll_table(&mut self.table, self.jobs.len(), height, delta, single);
+                    self.move_by(step);
+                }
+            }
+        }
+    }
+
     /// Handle page exits and immediate refreshes before passing movement keys to the panels.
     fn resources_key(&mut self, key: KeyCode, count: u16) {
         match key {
-            KeyCode::Esc | KeyCode::Char('g') => self.show_tab(Tab::Jobs),
+            KeyCode::Esc => self.show_tab(Tab::Jobs),
             KeyCode::Char('r') => {
                 self.resources.refresh();
                 self.queue.request(Duration::ZERO);
@@ -101,7 +213,6 @@ impl App {
     /// an expanded reader.
     fn jobs_key(&mut self, key: KeyCode, count: u16) -> ControlFlow<()> {
         match key {
-            KeyCode::Char('g') if self.reader.is_none() => self.show_tab(Tab::Resources),
             KeyCode::Esc | KeyCode::Char('q' | 'd') if self.details.is_some() => {
                 self.details = None;
             }
@@ -157,22 +268,19 @@ impl App {
                 self.details = None;
                 self.reader = Some(std::mem::take(&mut self.preview_reader));
             }
-            KeyCode::Up | KeyCode::Char('k') => self.move_by(-(count as isize)),
-            KeyCode::Down | KeyCode::Char('j') => self.move_by(count as isize),
-            KeyCode::PageUp | KeyCode::PageDown => {
-                let delta = page_delta(&mut self.table, self.jobs.len(), self.list_page, key);
+            _ => {
+                let delta =
+                    table_delta(&mut self.table, self.jobs.len(), self.list_page, key, count);
                 self.move_by(delta);
             }
-            _ => {}
         }
     }
 
     /// Route keys between highlights and individual events. Window and filter changes reuse
     /// local snapshots. A reset requests fresh data from both sources.
     pub(super) fn activity_key(&mut self, key: KeyCode, count: u16) {
-        use KeyCode::{Char, Down, End, Enter, Esc, Home, Left, PageDown, PageUp, Right, Up};
+        use KeyCode::{Char, Enter, Esc, Left, Right};
         match key {
-            Char('g') => self.show_tab(Tab::Resources),
             Char('t' | 'T') => {
                 self.activity
                     .cycle_window(if key == Char('t') { 1 } else { -1 });
@@ -211,27 +319,14 @@ impl App {
                 self.history.request(Duration::ZERO);
             }
             _ => {
-                let a = &mut self.activity;
-                let (table, len) = if a.highlights.focused {
-                    (&mut a.highlights.table, a.highlights.groups.len())
-                } else {
-                    let len = a.visible_events().len();
-                    (&mut a.table, len)
-                };
-                let (Some(index), Some(last)) = (table.selected(), len.checked_sub(1)) else {
-                    return;
-                };
-                let next = match key {
-                    Up | Char('k') => index.saturating_sub(usize::from(count)),
-                    Down | Char('j') => (index + usize::from(count)).min(last),
-                    PageUp | PageDown => index
-                        .saturating_add_signed(page_delta(table, len, self.list_page, key))
-                        .min(last),
-                    Home => 0,
-                    End | Char('G') => last,
-                    _ => return,
-                };
-                table.select(Some(next));
+                let height = self.list_page;
+                let (table, len) = self.activity_table();
+                let delta = table_delta(table, len, height, key, count);
+                if let Some(i) = table.selected() {
+                    table.select(Some(
+                        i.saturating_add_signed(delta).min(len.saturating_sub(1)),
+                    ));
+                }
             }
         }
     }
