@@ -51,8 +51,11 @@ a time window or event filter, a highlight to expand it, or an event to open
 its job. In Jobs, click a row to select it. Click stdout/stderr or Pretty/Raw
 in the log header to switch streams or rendering modes.
 
-The mouse wheel acts like PageUp/PageDown in the focused view, including inside
-tmux when it forwards mouse events. SlurmLens releases mouse capture on exit.
+The wheel scrolls the panel under the pointer. Lists and Resources move by a
+page. Logs and details move by three lines. Scroll up in the preview to freeze
+the log without changing jobs. Scroll back to the bottom or click PAUSED to
+resume. This works inside tmux when it forwards mouse events. SlurmLens
+releases mouse capture on exit.
 Use `j` and `k` to move one row or type a count first, e.g. `5j` down five rows
 or `12k` up twelve. Esc cancels a pending count. Digits in a filter or log
 search remain ordinary text.

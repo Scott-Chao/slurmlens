@@ -16,8 +16,8 @@ use ratatui::{
     DefaultTerminal,
     crossterm::{
         event::{
-            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
-            MouseButton, MouseEventKind,
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton,
+            MouseEventKind,
         },
         execute,
     },
@@ -67,8 +67,15 @@ fn run(
                     redraw = true;
                     continue;
                 }
-                MouseEventKind::ScrollUp => KeyCode::PageUp.into(),
-                MouseEventKind::ScrollDown => KeyCode::PageDown.into(),
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    app.wheel(
+                        mouse.column,
+                        mouse.row,
+                        mouse.kind == MouseEventKind::ScrollUp,
+                    );
+                    redraw = true;
+                    continue;
+                }
                 _ => continue,
             },
             Event::Resize(..) => {

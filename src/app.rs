@@ -36,7 +36,7 @@ enum Tab {
 // Debounce arrow-key navigation so skipped rows do not each start an SSH query.
 const PREVIEW_DELAY: Duration = Duration::from_millis(250);
 
-/// Expanded log viewport. Scrolling away from the end freezes the displayed snapshot while
+/// Log viewport for either the clipped preview or expanded reader. Scrolling away from the end freezes the displayed snapshot while
 /// newer output continues to arrive.
 #[derive(Default)]
 struct Reader {
@@ -115,6 +115,7 @@ pub(super) struct App {
     queue: Refresh,
     stderr: bool,
     preview: String,
+    preview_reader: Reader,
     log_view: crate::log::LogView,
     raw_log: bool,
     log: Refresh,
@@ -222,7 +223,11 @@ impl App {
         let next = index.unwrap_or(0);
         let failed = jobs.get(next).is_some_and(Job::failed);
         // A newly failed job defaults to stderr unless the user is reading a frozen log.
-        let switch = finished && failed && !self.stderr && self.reader.is_none();
+        let switch = finished
+            && failed
+            && !self.stderr
+            && self.reader.is_none()
+            && self.preview_reader.paused.is_none();
         self.table.select((!jobs.is_empty()).then_some(next));
         self.jobs = jobs;
         if !keep_log || switch {
@@ -237,6 +242,7 @@ impl App {
     /// without querying log paths.
     fn schedule_preview(&mut self) {
         // Changing jobs or streams cancels the previous query and its timer.
+        self.preview_reader = Reader::default();
         self.log = Refresh::default();
         if self.selected().is_none() {
             self.reader = None;

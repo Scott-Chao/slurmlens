@@ -14,7 +14,18 @@ use ratatui::{
 use std::ops::ControlFlow;
 
 #[derive(Clone, Copy)]
+pub(super) enum Panel {
+    Jobs,
+    Details,
+    Log,
+    Resources,
+    Highlights,
+    Events,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Action {
+    Resume,
     Tab(Tab),
     Key(KeyCode),
     Window(Option<i64>),
@@ -25,11 +36,19 @@ pub(super) enum Action {
 }
 
 #[derive(Default)]
-pub(super) struct Targets(Vec<(Rect, Action)>);
+pub(super) struct Targets {
+    clicks: Vec<(Rect, Action)>,
+    panels: Vec<(Rect, Panel)>,
+}
 
 impl Targets {
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.clicks.clear();
+        self.panels.clear();
+    }
+
+    pub fn panel(&mut self, area: Rect, panel: Panel) {
+        self.panels.push((area, panel));
     }
 
     /// Columns are terminal cells measured from the left of the rendered line.
@@ -38,7 +57,7 @@ impl Targets {
             return;
         }
         let width = len.min(area.width as usize - start);
-        self.0.push((
+        self.clicks.push((
             Rect::new(area.x + start as u16, area.y, width as u16, 1),
             action,
         ));
@@ -91,10 +110,47 @@ impl Targets {
 }
 
 impl App {
+    pub(crate) fn wheel(&mut self, x: u16, y: u16, up: bool) {
+        let Some(&(area, panel)) = self
+            .targets
+            .panels
+            .iter()
+            .find(|(rect, _)| rect.contains(Position::new(x, y)))
+        else {
+            return;
+        };
+        self.count = 0;
+        let page = if up {
+            KeyCode::PageUp
+        } else {
+            KeyCode::PageDown
+        };
+        let line = if up { KeyCode::Up } else { KeyCode::Down };
+        match panel {
+            Panel::Jobs if self.search.is_none() => self.jobs_list_key(page, 1),
+            Panel::Jobs => {}
+            Panel::Details => self.scroll_details(line, 3),
+            Panel::Log => {
+                let reader = self.reader.as_mut().unwrap_or(&mut self.preview_reader);
+                reader.scroll(line, &self.preview, 3);
+            }
+            Panel::Resources => self.resources.key(page, 1),
+            Panel::Highlights | Panel::Events => {
+                let highlights = matches!(panel, Panel::Highlights);
+                self.activity.highlights.focused = highlights;
+                self.list_page = area
+                    .height
+                    .saturating_sub(if highlights { 2 } else { 3 })
+                    .max(1);
+                self.activity_key(page, 1);
+            }
+        }
+    }
+
     pub(crate) fn click(&mut self, x: u16, y: u16) -> ControlFlow<()> {
         let Some(&(_, action)) = self
             .targets
-            .0
+            .clicks
             .iter()
             .find(|(r, _)| r.contains(Position::new(x, y)))
         else {
@@ -102,6 +158,10 @@ impl App {
         };
         self.count = 0;
         match action {
+            Action::Resume => {
+                let reader = self.reader.as_mut().unwrap_or(&mut self.preview_reader);
+                reader.read_key(KeyCode::End, &self.preview);
+            }
             Action::Key(key) => return self.handle_key(key.into()),
             Action::Tab(tab) => {
                 if tab != self.tab {
@@ -158,6 +218,55 @@ mod tests {
         let y = (i / width as usize) as u16;
         assert!(app.click(x, y).is_continue());
         app.tick_demo();
+    }
+
+    #[test]
+    fn preview_wheel_freezes_and_resumes_without_selecting_another_job() {
+        let mut app = App::demo();
+        click(&mut app, 100, 30, "Jobs");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal.draw(|f| ui::draw(f, "DEMO", app)).unwrap();
+        };
+        app.preview = (0..120).map(|i| format!("line {i}\n")).collect();
+        draw(&mut app);
+        let job = app.table.selected();
+        let bottom = app.preview_reader.bottom;
+        app.wheel(10, 24, true);
+        app.preview.push_str("new output");
+        draw(&mut app);
+        let (top, text) = app.preview_reader.paused.as_ref().unwrap();
+        assert_eq!(*top, bottom - 3);
+        assert!(!text.contains("new output"));
+        assert_eq!(job, app.table.selected());
+        app.wheel(10, 24, false);
+        draw(&mut app);
+        assert!(app.preview_reader.paused.is_none());
+        assert_eq!(app.preview_reader.bottom, bottom + 1);
+        app.wheel(10, 24, true);
+        app.wheel(10, 6, false);
+        assert_ne!(job, app.table.selected());
+        assert!(app.preview_reader.paused.is_none());
+    }
+
+    #[test]
+    fn expanded_log_keeps_the_frozen_preview_and_scrolls_by_three_rows() {
+        let mut app = App::demo();
+        click(&mut app, 100, 30, "Jobs");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.preview = "x".repeat(110) + &"\nline".repeat(100);
+        terminal.draw(|f| ui::draw(f, "DEMO", &mut app)).unwrap();
+        for _ in 0..10 {
+            app.wheel(10, 24, true);
+        }
+        let top = app.preview_reader.paused.as_ref().unwrap().0;
+        app.preview = "updated".into();
+        assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+        terminal.draw(|f| ui::draw(f, "DEMO", &mut app)).unwrap();
+        app.wheel(10, 6, true);
+        let (row, text) = app.reader.unwrap().paused.unwrap();
+        assert_eq!(row, top + 1 - 3);
+        assert!(text.starts_with('x'));
     }
 
     #[test]

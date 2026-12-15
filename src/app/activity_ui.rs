@@ -268,6 +268,9 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         0
     };
     let [highlights_area, body] = Layout::vertical([Length(summary_height), Fill(1)]).areas(body);
+    app.targets
+        .panel(highlights_area, super::mouse::Panel::Highlights);
+    app.targets.panel(body, super::mouse::Panel::Events);
     app.list_page = if groups.focused {
         highlights_area.height.saturating_sub(2)
     } else {

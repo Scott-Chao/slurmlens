@@ -1,6 +1,6 @@
 //! Keyboard routing. Search owns text input, then global shortcuts take priority
 //! over the active tab. Within Jobs, Esc closes one layer at a time.
-use super::{App, Reader, Tab};
+use super::{App, Tab};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::{ops::ControlFlow, time::Duration};
@@ -146,7 +146,7 @@ impl App {
     }
 
     /// Handle list navigation and search once the log reader has released keyboard focus.
-    fn jobs_list_key(&mut self, key: KeyCode, count: u16) {
+    pub(super) fn jobs_list_key(&mut self, key: KeyCode, count: u16) {
         match key {
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Esc if !self.filter.is_empty() => {
@@ -155,7 +155,7 @@ impl App {
             }
             KeyCode::Enter if self.selected().is_some() => {
                 self.details = None;
-                self.reader = Some(Reader::default());
+                self.reader = Some(std::mem::take(&mut self.preview_reader));
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-(count as isize)),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(count as isize),
@@ -169,7 +169,7 @@ impl App {
 
     /// Route keys between highlights and individual events. Window and filter changes reuse
     /// local snapshots. A reset requests fresh data from both sources.
-    fn activity_key(&mut self, key: KeyCode, count: u16) {
+    pub(super) fn activity_key(&mut self, key: KeyCode, count: u16) {
         use KeyCode::{Char, Down, End, Enter, Esc, Home, Left, PageDown, PageUp, Right, Up};
         match key {
             Char('g') => self.show_tab(Tab::Resources),

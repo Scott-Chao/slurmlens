@@ -167,7 +167,19 @@ impl Reader {
                 Some(start + skip.min(line.len().saturating_sub(1)))
             });
             let changed = view.layout.is_none_or(|old| old.0 != log.revision);
+            // A paused preview stores logical lines. Convert its top line to a
+            // wrapped screen row on the first draw after expanding.
+            let from_preview = view.layout.is_none();
             view.reflow(log, width);
+            if from_preview && let Some((top, _)) = &mut self.paused {
+                let byte = view
+                    .plain
+                    .split_inclusive('\n')
+                    .take(*top)
+                    .map(str::len)
+                    .sum::<usize>();
+                *top = view.row_at(view.glyphs.partition_point(|g| g.bytes.start < byte));
+            }
             view.layout = Some(layout);
             if let Some(find) = &mut view.find {
                 if changed {

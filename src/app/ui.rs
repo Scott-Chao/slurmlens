@@ -1,6 +1,9 @@
 //! Shared dashboard layout and Jobs panels. Activity and Resources draw their own content.
 
-use super::{App, Tab, mouse::Action};
+use super::{
+    App, Tab,
+    mouse::{Action, Panel},
+};
 use crate::{slurm::Job, theme::*};
 use ratatui::{
     Frame,
@@ -52,6 +55,7 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     match app.tab {
         Tab::Activity => return super::activity_ui::draw(frame, content, footer, app),
         Tab::Resources => {
+            app.targets.panel(content, Panel::Resources);
             return super::resource_ui::draw(
                 frame,
                 content,
@@ -75,11 +79,14 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     };
     let [table, preview] = Layout::vertical([Length(list), Fill(1)]).areas(content);
     if list > 0 {
+        app.targets.panel(table, Panel::Jobs);
         draw_jobs(frame, table, app);
     }
     if app.details.is_some() {
+        app.targets.panel(preview, Panel::Details);
         draw_details(frame, preview, app);
     } else {
+        app.targets.panel(preview, Panel::Log);
         draw_preview(frame, preview, app);
     }
     draw_footer(frame, footer, app);
@@ -460,7 +467,12 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "stdout"
     };
-    let paused = app.reader.as_ref().is_some_and(|r| r.paused.is_some());
+    let paused = app
+        .reader
+        .as_ref()
+        .unwrap_or(&app.preview_reader)
+        .paused
+        .is_some();
     let mut right = Line::from(format!(" {stream} ").fg(if app.stderr { AMBER } else { TEXT }));
     let mode_start = right.width();
     right.push_span(if app.raw_log {
@@ -518,12 +530,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             );
         }
         if paused {
-            targets.add(
-                rect,
-                pause_start,
-                " PAUSED ".len(),
-                Action::Key(KeyCode::Char('G')),
-            );
+            targets.add(rect, pause_start, " PAUSED ".len(), Action::Resume);
         }
     };
     if !detailed && area.width as usize > job.id.len() + right.width() + 5 {
@@ -576,8 +583,19 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     if let Some(reader) = &mut app.reader {
         reader.draw(frame, body, &mut app.log_view, &app.preview, app.raw_log);
     } else {
-        let lines = &app.log_view.prepare(&app.preview, app.raw_log).lines;
-        let lines = &lines[lines.len().saturating_sub(body.height.min(80) as usize)..];
+        let reader = &mut app.preview_reader;
+        let source = reader
+            .paused
+            .as_ref()
+            .map_or(&app.preview, |(_, text)| text);
+        let lines = &app.log_view.prepare(source, app.raw_log).lines;
+        reader.page = usize::from(body.height.min(80));
+        reader.bottom = lines.len().saturating_sub(reader.page);
+        let top = reader.paused.as_mut().map_or(reader.bottom, |(top, _)| {
+            *top = (*top).min(reader.bottom);
+            *top
+        });
+        let lines = &lines[top..lines.len().min(top + reader.page)];
         for (line, row) in lines.iter().zip(body.rows()) {
             let clipped = line.width() > usize::from(row.width);
             let width = row.width.saturating_sub(u16::from(clipped));
