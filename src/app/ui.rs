@@ -600,33 +600,16 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Line::from(app.log.error.as_str()).fg(AMBER), warning);
         body = rest;
     }
-    if let Some(reader) = &mut app.reader {
-        reader.draw(frame, body, &mut app.log_view, &app.preview, app.raw_log);
-    } else {
-        let reader = &mut app.preview_reader;
-        let source = reader
-            .paused
-            .as_ref()
-            .map_or(&app.preview, |(_, text)| text);
-        let lines = &app.log_view.prepare(source, app.raw_log).lines;
-        reader.page = usize::from(body.height.min(80));
-        reader.bottom = lines.len().saturating_sub(reader.page);
-        let top = reader.paused.as_mut().map_or(reader.bottom, |(top, _)| {
-            *top = (*top).min(reader.bottom);
-            *top
-        });
-        let lines = &lines[top..lines.len().min(top + reader.page)];
-        for (line, row) in lines.iter().zip(body.rows()) {
-            let clipped = line.width() > usize::from(row.width);
-            let width = row.width.saturating_sub(u16::from(clipped));
-            frame.buffer_mut().set_line(row.x, row.y, line, width);
-            if clipped && row.width > 0 {
-                frame
-                    .buffer_mut()
-                    .set_string(row.x + width, row.y, "…", MUTED);
-            }
-        }
-    }
+    let preview = app.reader.is_none();
+    let reader = app.reader.as_mut().unwrap_or(&mut app.preview_reader);
+    reader.draw(
+        frame,
+        body,
+        &mut app.log_view,
+        &app.preview,
+        app.raw_log,
+        preview,
+    );
 }
 
 /// Prioritize shortcuts for the focused panel and fit hints to the available columns.
@@ -713,7 +696,7 @@ fn log_styling_preserves_text() {
                 .prepare(text, false)
                 .lines
                 .first()
-                .map(ToString::to_string)
+                .map(|line| line.text.to_string())
                 .unwrap_or_default(),
             text
         );

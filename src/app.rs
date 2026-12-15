@@ -54,8 +54,8 @@ impl Reader {
         let top = match key {
             KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(usize::from(count)),
             KeyCode::Down | KeyCode::Char('j') => offset + usize::from(count),
-            KeyCode::PageUp => offset.saturating_sub(self.page),
-            KeyCode::PageDown => offset + self.page,
+            KeyCode::PageUp => self.view.previous_page(offset, self.page),
+            KeyCode::PageDown => self.view.page_end(offset, self.page),
             KeyCode::Home => 0,
             KeyCode::End | KeyCode::Char('G') => self.bottom,
             _ => return,

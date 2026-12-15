@@ -1,6 +1,8 @@
 //! Convert one bounded log snapshot to safe, styled lines. Never forward remote
 //! terminal commands to the local terminal, even in the raw view.
 
+mod metrics;
+
 use crate::theme::{AMBER, BLUE, MUTED, RED};
 use ansi_to_tui::IntoText;
 use ratatui::{
@@ -10,20 +12,70 @@ use ratatui::{
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// One logical line before wrapping. An inserted header points at its first
+/// record so switching to Raw can always recover the original position.
+pub struct LogLine {
+    pub text: Line<'static>,
+    pub source: usize,
+    pub table: Option<usize>,
+}
+
+pub struct MetricTable {
+    pub header: usize,
+    pub column_ends: Vec<usize>,
+}
+
 /// Cache by snapshot contents because a paused reader can outlive many refreshes.
 #[derive(Default)]
 pub struct LogView {
     source: String,
     raw: bool,
     pub revision: usize,
-    pub lines: Vec<Line<'static>>,
+    pub lines: Vec<LogLine>,
+    pub tables: Vec<MetricTable>,
 }
 
 impl LogView {
+    fn format_lines(&mut self, input: Vec<Line<'static>>, raw: bool) {
+        self.lines.clear();
+        self.tables.clear();
+        let count = input.len();
+        let mut lines = input.into_iter();
+        while !lines.as_slice().is_empty() {
+            let source = count - lines.len();
+            if !raw && let Some(block) = metrics::table(lines.as_slice()) {
+                let table = Some(self.tables.len());
+                self.tables.push(MetricTable {
+                    header: self.lines.len(),
+                    column_ends: block.ends,
+                });
+                self.lines.push(LogLine {
+                    text: block.header,
+                    source,
+                    table,
+                });
+                for (i, text) in block.rows.into_iter().enumerate() {
+                    self.lines.push(LogLine {
+                        text,
+                        source: source + i,
+                        table,
+                    });
+                    lines.next();
+                }
+            } else {
+                self.lines.push(LogLine {
+                    text: lines.next().unwrap(),
+                    source,
+                    table: None,
+                });
+            }
+        }
+    }
+
     pub fn prepare(&mut self, source: &str, raw: bool) -> &Self {
         if self.raw != raw || self.source != source {
             self.revision += 1;
-            self.lines = render(source, raw);
+            self.format_lines(render(source, raw), raw);
             self.source.clear();
             self.source.push_str(source);
             self.raw = raw;
@@ -248,4 +300,35 @@ fn recognize_dated_clocks_inside_launcher_and_worker_logs() {
     for line in render("GPU0: 0000:00:00.0\n0000:00:00.0", false) {
         assert_eq!(line.spans[0].style.fg, None);
     }
+}
+
+#[test]
+fn headers_share_the_first_record_and_do_not_shift_later_sources() {
+    let text = "{'step': 1}\n{'step': 2}\nWARNING\n{'loss': 0.25}\n{'loss': 0.5}";
+    let mut cache = LogView::default();
+    let pretty = cache.prepare(text, false);
+    assert_eq!(pretty.tables.len(), 2);
+    assert_eq!(pretty.tables[1].header, 4);
+    let positions: Vec<_> = pretty.lines.iter().map(|l| (l.source, l.table)).collect();
+    assert_eq!(
+        positions,
+        [
+            (0, Some(0)),
+            (0, Some(0)),
+            (1, Some(0)),
+            (2, None),
+            (3, Some(1)),
+            (3, Some(1)),
+            (4, Some(1))
+        ]
+    );
+    let raw = cache.prepare(text, true);
+    assert!(raw.tables.is_empty());
+    assert_eq!(raw.lines.len(), 5);
+    assert!(
+        raw.lines
+            .iter()
+            .enumerate()
+            .all(|(i, l)| l.source == i && l.table.is_none())
+    );
 }

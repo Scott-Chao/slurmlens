@@ -23,17 +23,24 @@ struct Glyph {
     style: Style,
 }
 
+/// Wrapping adds rows, but never changes the order of logical lines.
+struct ScreenRow {
+    first_glyph: usize,
+    logical: usize,
+    /// Screen row of the table header, for metric data rows only.
+    table_header: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Viewport {
     pub(super) no_wrap: bool,
     pub(super) find: Option<Find>,
     left: usize,
     max_left: usize,
-    layout: Option<(usize, usize, bool)>,
+    layout: Option<(usize, usize, bool, bool)>,
     plain: String,
     glyphs: Vec<Glyph>,
-    // Index of the first glyph on each visual row, including empty rows.
-    rows: Vec<usize>,
+    rows: Vec<ScreenRow>,
 }
 
 #[derive(Default)]
@@ -121,8 +128,8 @@ impl Reader {
                 });
             }
             Char('w') => view.no_wrap = !view.no_wrap,
-            Left if view.no_wrap => view.left = view.left.saturating_sub(8),
-            Right if view.no_wrap && view.left < view.max_left => {
+            Left if view.left > 0 => view.left = view.left.saturating_sub(8),
+            Right if view.left < view.max_left => {
                 self.paused
                     .get_or_insert_with(|| (self.bottom, latest.to_owned()));
                 view.left = (view.left + 8).min(view.max_left);
@@ -144,42 +151,33 @@ impl Reader {
         cache: &mut LogView,
         latest: &str,
         raw: bool,
+        preview: bool,
     ) {
         if area.is_empty() {
             return;
         }
         let source = self.paused.as_ref().map_or(latest, |(_, s)| s.as_str());
+        // Resolve the old screen row before prepare replaces the logical lines.
+        let record = self
+            .paused
+            .as_ref()
+            .and_then(|(row, _)| self.view.rows.get(*row))
+            .and_then(|row| cache.lines.get(row.logical))
+            .map(|line| line.source);
         let log = cache.prepare(source, raw);
         let width = usize::from(area.width);
         let view = &mut self.view;
-        let layout = (log.revision, width, view.no_wrap);
+        let layout = (log.revision, width, view.no_wrap, preview);
         if view.layout != Some(layout) {
             // Retain the source position of the top row across resize and wrap changes.
             let anchor = self.paused.as_ref().and_then(|(row, _)| {
-                let start = *view.rows.get(*row)?;
-                let end = view
-                    .rows
-                    .get(*row + 1)
-                    .copied()
-                    .unwrap_or(view.glyphs.len());
-                let line = &view.glyphs[start..end];
+                let start = view.rows.get(*row)?.first_glyph;
+                let line = view.row_glyphs(*row);
                 let skip = line.partition_point(|g| g.x < view.left);
                 Some(start + skip.min(line.len().saturating_sub(1)))
             });
             let changed = view.layout.is_none_or(|old| old.0 != log.revision);
-            // A paused preview stores logical lines. Convert its top line to a
-            // wrapped screen row on the first draw after expanding.
-            let from_preview = view.layout.is_none();
-            view.reflow(log, width);
-            if from_preview && let Some((top, _)) = &mut self.paused {
-                let byte = view
-                    .plain
-                    .split_inclusive('\n')
-                    .take(*top)
-                    .map(str::len)
-                    .sum::<usize>();
-                *top = view.row_at(view.glyphs.partition_point(|g| g.bytes.start < byte));
-            }
+            view.reflow(log, width, preview);
             view.layout = Some(layout);
             if let Some(find) = &mut view.find {
                 if changed {
@@ -187,7 +185,12 @@ impl Reader {
                 }
                 find.reveal = true;
             }
-            if let (Some(index), Some((top, _))) = (anchor, &mut self.paused) {
+            if changed && let (Some(source), Some((top, _))) = (record, &mut self.paused) {
+                *top = view
+                    .rows
+                    .partition_point(|row| log.lines[row.logical].source < source);
+                view.left = 0;
+            } else if let (Some(index), Some((top, _))) = (anchor, &mut self.paused) {
                 *top = view.row_at(index);
                 if view.no_wrap
                     && let Some(glyph) = view.glyphs.get(index)
@@ -196,8 +199,15 @@ impl Reader {
                 }
             }
         }
-        self.page = usize::from(area.height);
-        self.bottom = view.rows.len().saturating_sub(self.page);
+        self.page = usize::from(if preview {
+            area.height.min(80)
+        } else {
+            area.height
+        });
+        // Following the tail must show the last content row even when a
+        // pinned header takes one line at the top.
+        let bottom = view.rows.len().saturating_sub(self.page);
+        self.bottom = bottom + usize::from(view.page_end(bottom, self.page) < view.rows.len());
         let mut top = self.bottom;
         if let Some((offset, _)) = &mut self.paused {
             if let Some(find) = &mut view.find
@@ -205,40 +215,91 @@ impl Reader {
                 && let Some(hit) = find.hits.get(find.current)
             {
                 let index = view.glyphs.partition_point(|g| g.bytes.end <= hit.start);
-                *offset = view.row_at(index).saturating_sub(self.page / 2);
-                if view.no_wrap
-                    && let Some(glyph) = view.glyphs.get(index)
-                {
+                let row = view.row_at(index);
+                let anchor = row.saturating_sub(self.page / 2);
+                // A two-line viewport leaves only one data row below a pinned header.
+                *offset = anchor + usize::from(view.page_end(anchor, self.page) <= row);
+                if let Some(glyph) = view.glyphs.get(index) {
                     view.left = glyph.x.saturating_sub(width / 4).min(view.max_left);
                 }
             }
             *offset = (*offset).min(self.bottom);
             top = *offset;
         }
-        view.paint(frame, area, top);
+        view.paint(frame, area, top, log, preview);
     }
 }
 
 impl Viewport {
+    fn row_glyphs(&self, row: usize) -> &[Glyph] {
+        let end = self
+            .rows
+            .get(row + 1)
+            .map_or(self.glyphs.len(), |next| next.first_glyph);
+        &self.glyphs[self.rows[row].first_glyph..end]
+    }
+
     fn row_at(&self, index: usize) -> usize {
         self.rows
-            .partition_point(|&first| first <= index)
+            .partition_point(|row| row.first_glyph <= index)
             .saturating_sub(1)
     }
 
+    /// Only pin a header at the top of a table continuation, and only if
+    /// there is room to show data beneath it.
+    fn pinned_header(&self, top: usize, height: usize) -> Option<usize> {
+        if height < 2 {
+            return None;
+        }
+        let header = self.rows.get(top)?.table_header?;
+        self.rows
+            .get(top + 1)
+            .is_some_and(|next| next.table_header == Some(header))
+            .then_some(header)
+    }
+
+    /// First content row not visible on this page.
+    pub(super) fn page_end(&self, top: usize, height: usize) -> usize {
+        top + height - usize::from(self.pinned_header(top, height).is_some())
+    }
+
+    /// Start the previous page without leaving a gap before the current one.
+    pub(super) fn previous_page(&self, top: usize, height: usize) -> usize {
+        let previous = top.saturating_sub(height);
+        previous + usize::from(self.page_end(previous, height) < top)
+    }
+
     /// Lay out hard-wrapped rows at grapheme boundaries once per snapshot or resize.
-    fn reflow(&mut self, log: &LogView, width: usize) {
+    fn reflow(&mut self, log: &LogView, width: usize, preview: bool) {
         self.rows.clear();
         self.glyphs.clear();
         self.plain.clear();
         self.max_left = 0;
-        for line in &log.lines {
-            self.rows.push(self.glyphs.len());
+        let mut header_row = None;
+        for (i, line) in log.lines.iter().enumerate() {
+            let wrap = !preview && !self.no_wrap && line.table.is_none();
+            let table_header = line.table.and_then(|table| {
+                if log.tables[table].header == i {
+                    header_row = Some(self.rows.len());
+                    None
+                } else {
+                    header_row
+                }
+            });
+            self.rows.push(ScreenRow {
+                first_glyph: self.glyphs.len(),
+                logical: i,
+                table_header,
+            });
             let mut x = 0;
-            for g in line.styled_graphemes(Style::default()) {
+            for g in line.text.styled_graphemes(Style::default()) {
                 let w = usize::from(g.symbol.cell_width());
-                if !self.no_wrap && x > 0 && x + w > width {
-                    self.rows.push(self.glyphs.len());
+                if wrap && x > 0 && x + w > width {
+                    self.rows.push(ScreenRow {
+                        first_glyph: self.glyphs.len(),
+                        logical: i,
+                        table_header: None,
+                    });
                     x = 0;
                 }
                 let start = self.plain.len();
@@ -250,25 +311,91 @@ impl Viewport {
                 });
                 x += w;
             }
-            self.max_left = self.max_left.max(x.saturating_sub(width));
+            if !wrap && !preview {
+                self.max_left = self.max_left.max(x.saturating_sub(width));
+            }
             self.plain.push('\n');
         }
-        self.left = if self.no_wrap {
-            self.left.min(self.max_left)
-        } else {
-            0
-        };
+        self.left = self.left.min(self.max_left);
     }
 
-    fn paint(&self, frame: &mut Frame, area: Rect, top: usize) {
+    fn paint(&self, frame: &mut Frame, area: Rect, top: usize, log: &LogView, preview: bool) {
         let width = usize::from(area.width);
-        for (row, y) in (top..self.rows.len()).zip(area.y..area.bottom()) {
-            let end = self.rows.get(row + 1).copied().unwrap_or(self.glyphs.len());
-            let line = &self.glyphs[self.rows[row]..end];
-            let start = line.partition_point(|g| g.x < self.left);
-            for g in &line[start..] {
-                let x = g.x - self.left;
-                if x >= width {
+        let header = self.pinned_header(top, usize::from(area.height));
+        let content = header.into_iter().chain(top..self.rows.len());
+        for (row, y) in content.zip(area.y..area.bottom()) {
+            let logical = self.rows[row].logical;
+            let line = &log.lines[logical];
+            let glyphs = self.row_glyphs(row);
+            let table = line.table.map(|i| &log.tables[i]);
+            // A wide table can pan independently of wrapped messages. Clamp
+            // smaller tables to their own width so they never slide offscreen.
+            let mut left = if self.no_wrap { self.left } else { 0 };
+            let mut available = width;
+            let mut first = left;
+            if let Some(t) = table {
+                let ends = &t.column_ends;
+                let total = *ends.last().unwrap();
+                let is_header = logical == t.header;
+                left = self.left.min(total.saturating_sub(width));
+                first = left;
+                let start = ends.partition_point(|&end| end <= left);
+                let column_start = if start == 0 { 0 } else { ends[start - 1] + 2 };
+                if left > column_start {
+                    frame.buffer_mut().set_string(area.x, y, "…", MUTED);
+                    first += 1;
+                    if !is_header {
+                        // Panning into padding is safe; panning into a value
+                        // must not leave a fragment that looks like a number.
+                        let from = glyphs.partition_point(|g| g.x < column_start);
+                        let cut_value = glyphs[from..]
+                            .iter()
+                            .take_while(|g| g.x < first && g.x < ends[start])
+                            .any(|g| !self.plain[g.bytes.clone()].trim().is_empty());
+                        if cut_value {
+                            first = ends[start].max(first);
+                        }
+                    }
+                }
+                if total > left + width {
+                    let margin = if width >= 6 { 5 } else { 1 };
+                    let visible = ends.partition_point(|&end| end <= left + width - margin);
+                    available = ends[..visible]
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(left);
+                    if is_header {
+                        let hidden = ends.len() - visible;
+                        let hint = if margin == 5 {
+                            format!(" …+{hidden:<2}")
+                        } else {
+                            "…".into()
+                        };
+                        // A shortened label still identifies an oversized
+                        // column. Its data, unlike the label, must stay whole.
+                        if available == 0 {
+                            available = width - margin;
+                        }
+                        frame
+                            .buffer_mut()
+                            .set_string(area.right() - margin as u16, y, hint, MUTED);
+                    } else if available == 0 {
+                        frame
+                            .buffer_mut()
+                            .set_string(area.right() - 1, y, "…", MUTED);
+                    }
+                }
+            } else if preview && line.text.width() > width {
+                available -= 1;
+                frame
+                    .buffer_mut()
+                    .set_string(area.right() - 1, y, "…", MUTED);
+            }
+            let start = glyphs.partition_point(|g| g.x < first);
+            for g in &glyphs[start..] {
+                let x = g.x - left;
+                if x >= available {
                     break;
                 }
                 let mut style = g.style;
@@ -286,7 +413,7 @@ impl Viewport {
                     area.x + x as u16,
                     y,
                     &self.plain[g.bytes.clone()],
-                    width - x,
+                    available - x,
                     style,
                 );
             }
@@ -299,22 +426,228 @@ mod tests {
     use super::*;
     use crate::app::{App, Tab, ui};
     use KeyCode::*;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        crossterm::event::{KeyEvent, KeyModifiers},
+    };
+    use std::collections::BTreeSet;
 
-    fn screen(app: &mut App, width: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+    fn screen_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::draw(f, "DEMO", app)).unwrap();
         terminal
             .backend()
             .buffer()
             .content()
-            .iter()
-            .map(|c| c.symbol())
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
             .collect()
+    }
+
+    fn screen(app: &mut App, width: u16) -> String {
+        screen_rows(app, width, 16).concat()
     }
 
     fn key(app: &mut App, key: KeyCode) {
         assert!(app.handle_key(key.into()).is_continue());
+    }
+
+    #[test]
+    fn demo_exercises_the_same_pretty_and_raw_pipeline() {
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        for c in "/84200".chars() {
+            key(&mut app, Char(c));
+        }
+        key(&mut app, Enter);
+        app.tick_demo();
+        let pretty = screen(&mut app, 94);
+        assert!(
+            pretty.contains("0.36800") && !pretty.contains("0.36800000"),
+            "{pretty}"
+        );
+        key(&mut app, Char('p'));
+        assert!(screen(&mut app, 94).contains("0.36800000"));
+    }
+
+    fn training_log() -> App {
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        app.preview=(100..145).map(|step|format!(
+            "{{'step': {step}, 'loss': 0.521410048, 'learning_rate': 2.500005e-5, 'supervised_tokens_seen': 3875253050, 'speed': 48947.2903}}\n"
+        )).collect();
+        app
+    }
+
+    #[test]
+    fn clipped_metrics_pin_headers_pan_and_keep_messages_visible() {
+        let mut app = training_log();
+        let text = screen(&mut app, 52);
+        assert!(
+            text.contains("step") && text.contains("…+") && text.contains("144"),
+            "{text}"
+        );
+        app.preview.push_str("WARNING: saving");
+        key(&mut app, Enter);
+        let text = screen(&mut app, 52);
+        assert!(
+            text.contains("learning_rate") && text.contains("0.52141") && !text.contains("48947")
+        );
+        for _ in 0..8 {
+            key(&mut app, Right);
+        }
+        let text = screen(&mut app, 52);
+        assert!(
+            text.contains("speed") && text.contains("48947") && text.contains("WARNING: saving"),
+            "{text}"
+        );
+        key(&mut app, Char('G'));
+        assert!(screen(&mut app, 52).contains("step"));
+        for c in "/48947".chars() {
+            key(&mut app, Char(c));
+        }
+        key(&mut app, Enter);
+        let text = screen(&mut app, 52);
+        assert!(text.contains("1/45") && text.contains("48947"));
+    }
+
+    #[test]
+    fn paging_in_both_directions_shows_every_metric_record_and_message() {
+        let ctrl = |c| KeyEvent::new(Char(c), KeyModifiers::CONTROL);
+        let visible_steps = |app: &mut App| -> BTreeSet<u16> {
+            screen_rows(app, 86, 16)
+                .iter()
+                .filter_map(|row| {
+                    let row = row.trim();
+                    row.strip_prefix("OBS ")
+                        .or_else(|| row.strip_prefix("{'step': "))
+                        .unwrap_or(row)
+                        .split_whitespace()
+                        .next()?
+                        .trim_end_matches(',')
+                        .parse()
+                        .ok()
+                })
+                .filter(|step| (100..145).contains(step))
+                .collect()
+        };
+        let all_steps = (100..145).collect::<BTreeSet<_>>();
+        for (up, down) in [(PageUp.into(), PageDown.into()), (ctrl('b'), ctrl('f'))] {
+            for mixed in [false, true] {
+                let mut app = training_log();
+                if mixed {
+                    app.preview = app
+                        .preview
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            if matches!(i, 0 | 13 | 14 | 29 | 42 | 44) {
+                                // Exercise wrapped text before, between and after tables.
+                                format!("OBS {} {}\n", 100 + i, "note ".repeat(22))
+                            } else {
+                                format!("{line}\n")
+                            }
+                        })
+                        .collect();
+                }
+                key(&mut app, Enter);
+                let mut backward = visible_steps(&mut app);
+                assert!(backward.contains(&144));
+                for _ in 0..8 {
+                    assert!(app.handle_key(up).is_continue());
+                    backward.extend(visible_steps(&mut app));
+                }
+                assert_eq!(backward, all_steps, "paging up: {up:?}, mixed={mixed}");
+
+                let mut forward = visible_steps(&mut app);
+                for _ in 0..8 {
+                    assert!(app.handle_key(down).is_continue());
+                    forward.extend(visible_steps(&mut app));
+                }
+                assert_eq!(forward, all_steps, "paging down: {down:?}, mixed={mixed}");
+                assert!(app.reader.as_ref().unwrap().paused.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_metric_table_omits_partial_values_and_can_pan_to_full_values() {
+        let mut app = training_log();
+        app.preview = concat!(
+            "{\"total_supervised_tokens_seen\": 3875253050, \"loss\": 0.52141}\n",
+            "{\"total_supervised_tokens_seen\": -4875253050, \"loss\": 0.61111}\n",
+        )
+        .into();
+        for expanded in [false, true] {
+            if expanded {
+                key(&mut app, Enter);
+            }
+            let narrow = screen_rows(&mut app, 32, 18);
+            assert!(narrow.iter().any(|row| row.contains("…+2")));
+            assert!(
+                narrow
+                    .iter()
+                    .all(|row| !row.contains("38752") && !row.contains("-4875")),
+                "{narrow:?}"
+            );
+            assert_eq!(
+                narrow
+                    .iter()
+                    .filter(|row| row.trim_matches([' ', '│']) == "…")
+                    .count(),
+                2
+            );
+        }
+        key(&mut app, Right);
+        let panned = screen_rows(&mut app, 32, 18).concat();
+        assert!(panned.contains("3875253050") && panned.contains("-4875253050"));
+        key(&mut app, Char('p'));
+        let raw = screen(&mut app, 90);
+        assert!(raw.contains("\"total_supervised_tokens_seen\": 3875253050"));
+    }
+
+    #[test]
+    fn panning_across_a_wide_integer_never_shows_just_its_suffix() {
+        let mut app = training_log();
+        app.preview = concat!(
+            "{\"counter\": 18446744073709551615, \"ok\": 1}\n",
+            "{\"counter\": -9223372036854775808, \"ok\": 0}\n",
+        )
+        .into();
+        key(&mut app, Enter);
+        screen_rows(&mut app, 24, 18);
+        key(&mut app, Right);
+        let panned = screen_rows(&mut app, 24, 18).concat();
+        assert!(panned.contains("ok"));
+        assert!(
+            !panned.contains("9551615") && !panned.contains("4775808"),
+            "{panned}"
+        );
+    }
+
+    #[test]
+    fn raw_uses_original_records_after_scroll_and_refresh() {
+        let mut app = training_log();
+        key(&mut app, Enter);
+        screen(&mut app, 64);
+        key(&mut app, PageUp);
+        screen(&mut app, 64);
+        let reader = app.reader.as_ref().unwrap();
+        let row = &reader.view.rows[reader.paused.as_ref().unwrap().0];
+        let source = app.log_view.lines[row.logical].source;
+        app.preview = "replacement".into();
+        key(&mut app, Char('p'));
+        let text = screen(&mut app, 64);
+        assert!(
+            text.contains(&format!("'step': {}", source + 100)) && text.contains("0.521410048"),
+            "{text}"
+        );
+        key(&mut app, Char('p'));
+        let text = screen(&mut app, 64);
+        assert!(text.contains("learning_rate") && text.contains("0.52141"));
+        key(&mut app, Char('G'));
+        assert!(screen(&mut app, 64).contains("replacement"));
     }
 
     #[test]

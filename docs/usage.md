@@ -133,6 +133,18 @@ four spaces. Raw shows control characters as escapes, including overwritten
 progress updates. Neither mode runs terminal commands. A snapshot can start
 mid-sequence, so complex terminal layouts may not be reproduced exactly.
 
+Pretty aligns consecutive flat JSON objects and simple Python dictionaries
+with similar keys and numeric metrics into tables. Repeated columns stay visible,
+missing values leave blank cells, and ordinary messages break the table.
+Integers retain their digits. Floats display about five significant digits.
+Press `p` for the original precision or to search the original field syntax.
+Nested records and unsupported formats stay as text.
+
+Table rows stay on one line. A header ending in `…+2` means two columns extend
+past the right edge. Press Enter and use ←/→ to pan even when ordinary text
+wraps. Press `G` to reset the horizontal position and follow new output.
+Try job `84200` in the offline demo.
+
 Press Enter to expand the current 64 KiB snapshot. Scroll with ↑/↓, j/k or
 PageUp/PageDown. Scrolling up freezes the displayed text while new snapshots
 arrive. Press gg to jump to the top, G to resume at the latest output, and

@@ -187,7 +187,12 @@ impl App {
                 if let Some(view) = &self.details {
                     self.scroll_details(line, rows(view.page));
                 } else if let Some(reader) = &mut self.reader {
-                    reader.scroll(line, &self.preview, rows(reader.page as u16));
+                    let motion = match key {
+                        Char('b') => KeyCode::PageUp,
+                        Char('f') => KeyCode::PageDown,
+                        _ => line,
+                    };
+                    reader.scroll(motion, &self.preview, rows(reader.page as u16));
                 } else {
                     let step =
                         scroll_table(&mut self.table, self.jobs.len(), height, delta, single);
