@@ -258,7 +258,7 @@ fn associations_survive_restricted_qos_definitions() {
 
 #[test]
 fn user_limits_include_other_accounts_and_prefixes() {
-    let (jobs, usage) = crate::slurm::queue(
+    let (jobs, usage, _) = crate::slurm::queue(
         "1|RUNNING|1|node|a|normal|cpu=8,mem=16G,gres/gpu=2,gres/gpu:a=2|test|a
 2|RUNNING|1|node|b|normal|cpu=4,mem=1024M,gres/gpu:b=1|other
 3_1|PENDING|0|Priority|a|normal|cpu=16,mem=32G,gres/gpu=4|test-pending",

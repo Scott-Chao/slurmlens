@@ -5,6 +5,7 @@ mod config;
 mod gpu;
 mod highlights;
 mod log;
+mod paths;
 mod refresh;
 mod resources;
 mod slurm;

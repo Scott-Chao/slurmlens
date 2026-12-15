@@ -440,3 +440,105 @@ fn vim_scrolling_targets_details_and_reader_without_triggering_plain_keys() {
     ctrl(&mut app, 'e');
     assert_eq!(app.filter, "gg");
 }
+
+#[test]
+fn accounting_event_reuses_paths_for_the_observed_submission() {
+    let mut app = App::default();
+    app.activity.queue_at = 100_000;
+    app.activity.history_at = 100_000;
+    app.live = slurm::queue(
+        "--timed--\n11|RUNNING|1|n|a|q|cpu=1|99000|99100|job1\n22|RUNNING|1|n|a|q|cpu=1|99010|99110|job2",
+        "",
+    )
+    .0;
+    app.merge();
+    app.activity.update(&app.live, &[], None);
+    let observed = app.live.pop().unwrap();
+    app.paths.confirm(&observed, false, "/logs/22.out", 100_000);
+    assert_eq!(app.selected().unwrap().id, "11");
+
+    // A different job was selected when 22 left the queue, so no live
+    // Jobs row can provide its identity when Activity opens it.
+    app.activity.queue_at += 15;
+    app.activity.history_at += 15;
+    app.merge();
+    app.activity.update(&app.live, &[], None);
+    assert_eq!(
+        app.activity.selected().unwrap().kind,
+        crate::activity::Kind::Accounting
+    );
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+    let job = app.selected().unwrap();
+    assert_eq!(job.id, "22");
+    assert_eq!(job.state, "ACCOUNTING");
+    assert_eq!(job.submitted, observed.submitted);
+    assert_eq!(job.started, observed.started);
+    assert_eq!(
+        app.paths.get(job).and_then(|paths| paths.stream(false)),
+        Some("/logs/22.out"),
+    );
+    let unverified = Job {
+        submitted: 0,
+        ..job.clone()
+    };
+    assert!(app.paths.get(&unverified).is_none());
+}
+
+#[test]
+fn losing_queue_timestamp_preserves_the_reading_position_not_the_cache_key() {
+    let known = |submit| {
+        slurm::queue(
+            &format!("--timed--\n22|RUNNING|1|n|a|q|cpu=1|{submit}|99110|job"),
+            "",
+        )
+        .0
+    };
+    for expanded in [false, true] {
+        let mut app = App::default();
+        app.replace(known(99010));
+        let observed = app.selected().unwrap().clone();
+        app.paths.confirm(&observed, false, "/logs/22.out", 100_000);
+        app.preview = "later output".into();
+        app.preview_reader.paused = Some((2, "old lines".into()));
+        if expanded {
+            app.reader = Some(std::mem::take(&mut app.preview_reader));
+        }
+        app.open_details();
+        let frozen = |app: &App| {
+            assert_eq!(
+                app.reader.as_ref().unwrap_or(&app.preview_reader).paused,
+                Some((2, "old lines".into())),
+            );
+            assert_eq!(app.preview, "later output");
+        };
+
+        // A fallback row can omit a timestamp. Do not turn it into a
+        // trusted identity or replace the frozen reader with a new one.
+        app.replace(slurm::jobs("22|RUNNING|2|n|job", ""));
+        frozen(&app);
+        assert_eq!(app.selected().unwrap().submitted, 0);
+        assert!(app.paths.get(app.selected().unwrap()).is_none());
+
+        app.replace(known(99010));
+        frozen(&app);
+
+        // Repeated timestamp-free rows must not erase knowledge of the
+        // earlier submission. A later confirmed different run resets it.
+        for _ in 0..2 {
+            app.replace(slurm::jobs("22|RUNNING|2|n|job", ""));
+            frozen(&app);
+        }
+        app.details.as_mut().unwrap().data.stdout = "/logs/22.out".into();
+        app.replace(known(99020));
+        assert!(
+            app.reader
+                .as_ref()
+                .unwrap_or(&app.preview_reader)
+                .paused
+                .is_none()
+        );
+        assert_eq!(app.preview, "Loading…");
+        assert!(app.details.as_ref().unwrap().data.stdout.is_empty());
+        assert!(app.paths.get(app.selected().unwrap()).is_none());
+    }
+}

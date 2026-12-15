@@ -268,6 +268,21 @@ impl Activity {
         self.rebuild(live, history);
     }
 
+    /// Recover the identity actually observed before a job left the queue.
+    pub fn waiting_job(&self, id: &str) -> Option<Job> {
+        Self::accounting_job(id, self.observed.active.get(id)?)
+    }
+
+    fn accounting_job(id: &str, entry: &Active) -> Option<Job> {
+        entry.missing_since.map(|_| Job {
+            id: id.into(),
+            state: "ACCOUNTING".into(),
+            submitted: entry.submit,
+            started: entry.start,
+            ..Default::default()
+        })
+    }
+
     /// Derive events locally from both snapshots. Visit mode includes newly discovered late
     /// records. Rolling windows use event time even for previously seen jobs. Restore selection
     /// by job ID, event kind and timestamp after sorting.
@@ -287,15 +302,7 @@ impl Activity {
             .observed
             .active
             .iter()
-            .filter_map(|(id, entry)| {
-                entry.missing_since.map(|_| Job {
-                    id: id.clone(),
-                    state: "ACCOUNTING".into(),
-                    submitted: entry.submit,
-                    started: entry.start,
-                    ..Default::default()
-                })
-            })
+            .filter_map(|(id, entry)| Self::accounting_job(id, entry))
             .collect::<Vec<_>>();
         for job in live.iter().chain(history).chain(&waiting) {
             let old = base.active.get(&job.id).filter(|_| start.is_none());
@@ -422,7 +429,7 @@ mod tests {
             time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ));
         let mut evening = session(100000);
-        let (queued, _) = slurm::queue(
+        let (queued, _, _) = slurm::queue(
             "--timed--\n1|PENDING|0|Priority|a|q|cpu=1|90000|120000|test",
             "",
         );
@@ -430,7 +437,8 @@ mod tests {
         assert!(evening.first && evening.events.is_empty());
         assert_eq!(evening.baseline.unwrap().active["1"].start, 0);
         let mut morning = session(130000);
-        let (running, _) = slurm::queue("--timed--\n1|RUNNING|2|n|a|q|cpu=1|90000|110000|test", "");
+        let (running, _, _) =
+            slurm::queue("--timed--\n1|RUNNING|2|n|a|q|cpu=1|90000|110000|test", "");
         let recent = slurm::history(
             "2_1|FAILED|2|n|125000|1:0|gpu|111000|112000|1||/work|test
 2_2|COMPLETED|2|n|126000|0:0|gpu|111000|112000|1||/work|test
@@ -474,7 +482,8 @@ mod tests {
     #[test]
     fn disappearing_job_remains_until_late_accounting_arrives() {
         let mut a = session(100000);
-        let (running, _) = slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|95000|96000|test", "");
+        let (running, _, _) =
+            slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|95000|96000|test", "");
         a.update(&running, &[], None);
         a.queue_at += 60;
         a.update(&[], &[], None);
@@ -511,7 +520,8 @@ mod tests {
     #[test]
     fn rolling_windows_include_seen_events_and_keep_the_visit_badge() {
         let mut a = session(200000);
-        let (live, _) = slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|196000|199900|test", "");
+        let (live, _, _) =
+            slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|196000|199900|test", "");
         let mut history = slurm::history(
             "1|FAILED|1|n|196400|1:0|gpu|110000|111000|1||/work|test
 2|FAILED|1|n|178400|1:0|gpu|110000|111000|1||/work|test

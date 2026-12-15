@@ -55,6 +55,13 @@ impl App {
         let jobs = self.poll_jobs(connection, config);
         let resources = self.poll_resources(connection, config);
         let preview = self.tab == Tab::Jobs && self.poll_preview(connection, config);
+        if jobs || preview {
+            self.paths.sync(
+                visits::directory().as_deref(),
+                &self.activity.scope,
+                &self.recent,
+            );
+        }
         jobs || resources || preview
     }
 
@@ -62,16 +69,23 @@ impl App {
     /// both queries and is abandoned if either fails.
     fn poll_jobs(&mut self, connection: &Connection, config: &Config) -> bool {
         let mut changed = false;
-        if let Some(result) = self
-            .queue
-            .poll(config.refresh_interval, || connection.start(slurm::QUEUE))
-        {
+        if let Some(result) = self.queue.poll(config.refresh_interval, || {
+            if self.skip_queue_paths {
+                connection.start(&format!("skip_paths=1\n{}", slurm::QUEUE))
+            } else {
+                connection.start(slurm::QUEUE)
+            }
+        }) {
             if let Ok(output) = result {
                 if let Some((at, body)) = output.split_once('\n').and_then(|(stamp, body)| {
                     Some((stamp.parse::<i64>().ok().filter(|v| *v > 0)?, body))
                 }) {
+                    let format;
+                    (self.live, self.resources.usage, format) =
+                        slurm::queue(body, &config.job_prefix);
+                    // Remember the negotiated format across refreshes.
+                    self.skip_queue_paths = format != slurm::QueueFormat::Paths;
                     self.activity.queue_at = at;
-                    (self.live, self.resources.usage) = slurm::queue(body, &config.job_prefix);
                     self.merge();
                 } else {
                     self.queue.error = "Invalid queue timestamp".into();
@@ -98,6 +112,14 @@ impl App {
                 }
             }
             changed = true;
+        }
+        if changed {
+            self.paths.snapshot(
+                &self.live,
+                &self.recent,
+                self.activity.queue_at,
+                self.activity.history_at,
+            );
         }
         // A manual reset needs both fresh results, even if an earlier refresh failed.
         let waiting_for_pair =
@@ -148,11 +170,11 @@ impl App {
     /// Update details and the selected log independently. Keep the last successful preview
     /// visible through transient read failures.
     fn poll_preview(&mut self, connection: &Connection, config: &Config) -> bool {
-        let Some(job) = self.selected() else {
+        let Some(job) = self.table.selected().and_then(|i| self.jobs.get(i)) else {
             return false;
         };
         let mut changed = false;
-        let key = (job.id.clone(), self.stderr);
+        let at = self.activity.queue_at.max(self.activity.history_at);
         let historical = !job.end.is_empty();
         // Completed jobs get a single snapshot. Manual refresh still works.
         let log_interval = if historical {
@@ -167,36 +189,33 @@ impl App {
                 config.refresh_interval
             };
             if let Some(result) = view.refresh.poll(interval, || {
-                connection.start(&slurm::detail_command(&key.0)?)
+                connection.start(&slurm::detail_command(&job.id)?)
             }) {
                 if let Ok(info) = result {
                     view.data = slurm::Details::controller(&info);
+                    self.paths.observe(job, &view.data, true, at);
                 }
                 changed = true;
             }
         }
-        let cached = self.paths.get(&key);
+        let cached = self
+            .paths
+            .get(job)
+            .and_then(|paths| paths.stream(self.stderr));
         if let Some(result) = self.log.poll(log_interval, || {
-            let command = slurm::log_command(&key.0, key.1, cached)?;
+            let command = slurm::log_command(&job.id, self.stderr, cached)?;
             connection.start_log(&command)
         }) {
             match result {
-                Ok(mut text) => {
-                    // Only the initial path lookup prepends metadata. A cached log
-                    // can legitimately start with a line that looks like a path.
-                    if cached.is_none()
-                        && let Some((path, body)) = text.split_once('\n')
-                        && let Some(path) = path.strip_prefix("path=")
-                    {
-                        if !path.chars().any(char::is_control) {
-                            self.paths.insert(key, path.to_owned());
-                        }
-                        text = body.to_owned();
+                Ok(text) => {
+                    let (header, body) = text.split_once('\n').unwrap_or(("", &text));
+                    if let Some(path) = header.strip_prefix("path=") {
+                        self.paths.confirm(job, self.stderr, path, at);
                     }
-                    self.preview = if text.is_empty() {
+                    self.preview = if body.is_empty() {
                         "Empty log · e switches stream".into()
                     } else {
-                        text
+                        body.to_owned()
                     };
                 }
                 Err(_) if self.log.updated.is_empty() => {

@@ -64,18 +64,7 @@ pub fn directory() -> Option<PathBuf> {
 /// session-only tracking.
 // Hold a separate, stable lock across read, merge and rename. Never wait on the UI thread.
 pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("visits.lock"))?;
-    lock.try_lock()?;
+    let _lock = lock(dir, "visits")?;
     let path = dir.join("visits.toml");
     let mut state = match fs::read_to_string(&path) {
         Ok(text) => {
@@ -107,8 +96,29 @@ pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
     }
     state.visits.push(visit);
     let text = toml::to_string(&state).map_err(io::Error::other)?;
+    write_atomic(dir, "visits", &text)?;
+    Ok(old)
+}
+
+pub fn lock(dir: &Path, name: &str) -> io::Result<fs::File> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(format!("{name}.lock")))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+pub fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     let tmp = dir.join(format!(
-        ".visits-{}-{}.tmp",
+        ".{name}-{}-{}.tmp",
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
@@ -120,12 +130,11 @@ pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
     let result = file
         .write_all(text.as_bytes())
         .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path));
+        .and_then(|_| fs::rename(&tmp, dir.join(format!("{name}.toml"))));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result?;
-    Ok(old)
+    result
 }
 
 impl Visit {

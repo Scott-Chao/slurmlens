@@ -129,8 +129,9 @@ from a top-level view.
 **What you can see depends on your site.** The login node needs `squeue`
 and `scontrol`. History uses `sacct`, and QoS discovery uses `sacctmgr`.
 Slurm versions and permissions vary. Live jobs remain accessible without
-accounting. Log previews need readable files and a known path, which may
-be unavailable after Slurm purges an old job.
+accounting. SlurmLens [caches observed log paths](docs/usage.md#how-historical-log-paths-are-recovered)
+locally for up to 24 hours after a job ends. Log previews still need a readable
+remote file. Log contents stay out of the cache.
 
 See the [user guide](docs/usage.md) for refresh settings, local state,
 mouse and keyboard controls, log search and how to interpret resource limits.

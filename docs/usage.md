@@ -158,8 +158,31 @@ stdout and stderr paths.
 
 Active jobs appear first. History loads separately and is sorted by end time.
 ACCOUNTING means the selected job left the queue before its final state arrived.
-Failed jobs open stderr by default. SlurmLens remembers resolved paths during
-the session. Older jobs may have no log path available from the controller.
+Failed jobs open stderr by default.
+
+### How historical log paths are recovered
+
+On supported clusters the normal queue refresh collects stdout, stderr and
+working directories for jobs matching your configured prefix, even on other
+tabs. SlurmLens reads log **contents** only for the selected job. A controller
+lookup can fill in missing paths or correct a missing or unreadable file path.
+SlurmLens skips ambiguous filename substitutions, including `%j` when only an
+array ID and task index are available.
+
+A private `job_paths.toml` beside `visits.toml` stores paths and identifying
+metadata. It never contains log text. A match requires the SSH host, cluster,
+remote user, full job ID and submission time. Without these fields or writable
+storage, paths are available only in memory. The offline demo skips this cache.
+
+Records expire 24 hours after the job ends, or after its last recorded sighting
+if the end time is unknown. While SlurmLens runs, unchanged jobs have their
+last sighting checkpointed hourly. Expired records are pruned on refresh or
+restart. Close all instances and delete `job_paths.toml` to clear the cache
+without resetting Activity.
+
+Jobs that finish between snapshots may have no known path once the controller
+drops them. The cache cannot restore deleted files or locate separate training
+logs written by the program.
 
 Press / to filter locally by job ID, name, state, node or queue reason. Matching ignores
 case. Enter applies the filter, Esc cancels editing, and Esc in the list

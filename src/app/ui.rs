@@ -337,14 +337,23 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         &job.details
     };
+    let cached = app.paths.get(job);
     let path = |stderr| {
-        app.paths
-            .get(&(job.id.clone(), stderr))
-            .unwrap_or(if stderr {
-                &view.data.stderr
-            } else {
-                &view.data.stdout
-            })
+        let current = if stderr {
+            &view.data.stderr
+        } else {
+            &view.data.stdout
+        };
+        if current.is_empty() {
+            cached.and_then(|p| p.stream(stderr)).unwrap_or_default()
+        } else {
+            current.as_str()
+        }
+    };
+    let workdir = if data.workdir.is_empty() {
+        cached.map_or("", |p| p.workdir.as_str())
+    } else {
+        &data.workdir
     };
     let state = if data.controller_state.is_empty() {
         &job.state
@@ -423,11 +432,20 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     lines.push(Line::from("─".repeat(width)).fg(EDGE));
     for (label, value) in [
-        ("WorkDir", data.workdir.as_str()),
+        ("WorkDir", workdir),
         ("stdout", path(false)),
         ("stderr", path(true)),
     ] {
         lines.extend(path_lines(label, known(value), width));
+    }
+    if app.paths.unavailable {
+        lines.push(Line::from("Path cache unavailable · session only").fg(AMBER));
+    } else if cached.is_some_and(|p| p.stream(false).is_some() || p.stream(true).is_some())
+        && !job.end.is_empty()
+        && view.data.stdout.is_empty()
+        && view.data.stderr.is_empty()
+    {
+        lines.push(Line::from("Log paths from local cache").fg(MUTED));
     }
     if !refresh.error.is_empty() {
         let error = if refresh.error.to_lowercase().contains("invalid job") {
@@ -738,8 +756,15 @@ fn details_scroll_independently_and_return_to_paused_log() {
     app.merge();
     app.move_by(1);
     *app.table.offset_mut() = 1;
-    app.paths
-        .insert(("2_1".into(), false), "/cached/out".into());
+    app.paths.observe(
+        &app.jobs[1],
+        &crate::slurm::Details {
+            stdout: "/cached/out".into(),
+            ..Default::default()
+        },
+        true,
+        100,
+    );
     app.reader = Some(super::Reader {
         paused: Some((5, "snapshot".into())),
         ..Default::default()

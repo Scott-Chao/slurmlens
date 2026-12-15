@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Print the remote clock first. Try timestamped rows, then resource-only rows, then basic job
+/// Print the remote clock first. Try paths, timestamps, resource-only rows, then basic job
 /// fields for older Slurm installations. Markers tell the parser which columns survived. Keep
 /// the free-form job name last.
 pub const QUEUE: &str = r#"
@@ -20,7 +20,11 @@ queue() {
     squeue --me --array --noheader --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT --Format="$1"
 }
 base='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,'
-if data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,SubmitTime:0|,StartTime:0|,Name:0"); then
+timed="${base}Account:0|,QOS:0|,tres-alloc:0|,SubmitTime:0|,StartTime:0|,"
+if [ -z "$skip_paths" ] && data=$(queue "${timed}ArrayJobID:0|,ArrayTaskID:0|,StdOut:0|:|,StdErr:0|:|,WorkDir:0|:|,Name:0"); then
+    echo '--paths--'
+    printf '%s\n' "$data"
+elif data=$(queue "${timed}Name:0"); then
     echo '--timed--'
     printf '%s\n' "$data"
 elif data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,Name:0"); then
@@ -127,50 +131,135 @@ impl Details {
     }
 }
 
+/// Only expand substitutions whose values are unambiguous in a queue row.
+/// An array task's numeric %j cannot be derived from its displayed A_a ID.
+fn queue_path(pattern: &str, id: &str, name: &str) -> String {
+    if !pattern.starts_with('/') || pattern.contains(['\\', '\u{fffd}']) {
+        return String::new();
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let array = id.split_once('_').filter(|(a, i)| numeric(a) && numeric(i));
+    let mut path = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            path.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('j') if numeric(id) => path.push_str(id),
+            Some(token @ ('A' | 'a')) => {
+                let Some((parent, task)) = array else {
+                    return String::new();
+                };
+                path.push_str(if token == 'A' { parent } else { task });
+            }
+            Some('x') if !name.is_empty() && !name.contains(['/', '\u{fffd}']) => {
+                path.push_str(name)
+            }
+            Some('%') => path.push('%'),
+            _ => return String::new(),
+        }
+    }
+    path
+}
+
+/// The unmarked fallback contains resources but no timestamps. The final
+/// field can contain pipes, so split only at the format's fixed boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QueueFormat {
+    Basic,
+    Resources,
+    Timed,
+    Paths,
+}
+
+impl QueueFormat {
+    fn split(output: &str) -> (Self, &str) {
+        match output.split_once('\n') {
+            Some(("--jobs-only--", rows)) => (Self::Basic, rows),
+            Some(("--timed--", rows)) => (Self::Timed, rows),
+            Some(("--paths--", rows)) => (Self::Paths, rows),
+            _ => (Self::Resources, output),
+        }
+    }
+
+    fn fields(self) -> usize {
+        match self {
+            Self::Basic => 5,
+            Self::Resources => 8,
+            Self::Timed => 10,
+            Self::Paths => 12,
+        }
+    }
+}
+
 /// Decode the queue body after its timestamp. Return prefix-matching rows and usage counters
 /// computed before filtering.
-pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) {
-    let timed = output.starts_with("--timed--\n");
-    let basic = output.starts_with("--jobs-only--\n");
+pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, QueueFormat) {
+    let (format, rows) = QueueFormat::split(output);
     let mut usage = crate::resources::Usage {
         prefix: prefix.into(),
-        complete: !basic,
+        complete: format != QueueFormat::Basic,
         ..Default::default()
     };
-    let jobs = output
-        .trim_start_matches("--timed--\n")
+    let jobs = rows
         .lines()
-        .filter(|line| !line.is_empty() && *line != "--jobs-only--")
+        .filter(|line| !line.is_empty())
         .filter_map(|line| {
-            let mut fields = line
-                .splitn(
-                    if basic {
-                        5
-                    } else if timed {
-                        10
-                    } else {
-                        8
-                    },
-                    '|',
-                )
-                .map(str::trim);
+            let mut fields = line.splitn(format.fields(), '|').map(str::trim);
             let id = fields.next()?;
             let state = fields.next()?;
             let time = fields.next()?;
             let node = fields.next()?;
-            let (account, qos, tres) = if basic {
+            let (account, qos, tres) = if format == QueueFormat::Basic {
                 ("", "", "")
             } else {
                 (fields.next()?, fields.next()?, fields.next()?)
             };
-            let (submitted, started) = if timed {
+            let (submitted, started) = if matches!(format, QueueFormat::Timed | QueueFormat::Paths)
+            {
                 let submit = epoch(fields.next()?);
                 let start = epoch(fields.next()?);
                 (submit, if state == "PENDING" { 0 } else { start })
             } else {
                 (0, 0)
             };
-            let name = fields.next()?;
+            // Slurm 21.08 can print the parent ID for every task under --Format.
+            // Use the explicit index so the key matches sacct even for siblings.
+            let full_id;
+            let id = if format == QueueFormat::Paths {
+                let parent = fields.next()?;
+                let task = fields.next()?;
+                if parent.parse::<u64>().is_ok() && task.parse::<u32>().is_ok() {
+                    full_id = format!("{parent}_{task}");
+                    full_id.as_str()
+                } else {
+                    id
+                }
+            } else {
+                id
+            };
+            let tail = fields.next()?;
+            let mut details = Details::default();
+            let name = if format == QueueFormat::Paths {
+                // Keep ordinary pipes and spaces in filenames and job names.
+                let mut parts = tail.split("|:|");
+                let out = parts.next()?;
+                let err = parts.next()?;
+                let dir = parts.next()?;
+                let name = parts.next()?;
+                if parts.next().is_none() {
+                    details.stdout = queue_path(out, id, name);
+                    details.stderr = queue_path(err, id, name);
+                    if dir.starts_with('/') && !dir.contains('\u{fffd}') {
+                        details.workdir = dir.into();
+                    }
+                }
+                tail.rsplit("|:|").next()?.trim()
+            } else {
+                tail
+            };
             // QoS user limits span accounts and jobs outside the configured name prefix.
             usage.record(state, name, account, qos, tres);
             name.starts_with(prefix).then(|| Job {
@@ -181,11 +270,12 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage) 
                 name: name.into(),
                 submitted,
                 started,
+                details,
                 ..Default::default()
             })
         })
         .collect();
-    (jobs, usage)
+    (jobs, usage, format)
 }
 
 #[cfg(test)]
@@ -286,17 +376,23 @@ pub fn detail_command(id: &str) -> io::Result<String> {
     Ok(format!("scontrol show job {id}"))
 }
 
-/// Read up to 64 KiB from the chosen stream. The first query returns a path header and log
-/// bytes together so later reads can bypass the controller.
-pub fn log_command(id: &str, stderr: bool, cached: Option<&String>) -> io::Result<String> {
-    if let Some(path) = cached {
-        let quoted = path.replace('\'', "'\\''");
-        return Ok(format!("tail -c 65536 -- '{quoted}'"));
-    }
+/// Always frame the response: cache contents may change while SSH is in flight.
+/// A missing or unreadable cached file gets one controller lookup in the same SSH call.
+pub fn log_command(id: &str, stderr: bool, cached: Option<&str>) -> io::Result<String> {
     let query = detail_command(id)?;
     let field = if stderr { "StdErr" } else { "StdOut" };
+    let cached = cached.unwrap_or_default().replace('\'', "'\\''");
     Ok(format!(
-        r#"info=$({query}) || exit 1
+        r#"cached='{cached}'
+if [ -f "$cached" ] && [ -r "$cached" ]; then
+    printf 'cached\n'
+    exec tail -c 65536 -- "$cached"
+fi
+if [ -n "$cached" ]; then
+    info=$({query} 2>/dev/null) || {{ echo 'Cached log missing or unreadable · controller unavailable' >&2; exit 1; }}
+else
+    info=$({query}) || exit 1
+fi
 logfile=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*{field}=//p')
 case "$logfile" in
     ''|none|'(null)') echo '{field} path unavailable' >&2; exit 1 ;;
@@ -497,4 +593,50 @@ fn controller_preserves_paths_and_selects_resources_by_state() {
         ));
         assert_eq!(crate::gpu::gpus(&data.tres), Some(count));
     }
+}
+
+#[test]
+fn queue_paths_keep_names_and_expand_only_known_fields() {
+    let output = "--paths--\n123|RUNNING|1|n|a|q||100|110|123|N/A|/my logs/%x-%j.out|:|/err/%%-%j|:|/work dir|:|name|extra\n42|PENDING|0|Priority|a|q||99|123|42|9|/out/%A_%a|:|/err/%j|:|/work|:|array";
+    let (rows, _, format) = queue(output, "");
+    assert!(format == QueueFormat::Paths);
+    assert_eq!(rows[0].details.stdout, "/my logs/name|extra-123.out");
+    assert_eq!(rows[0].details.stderr, "/err/%-123");
+    assert_eq!(rows[0].details.workdir, "/work dir");
+    assert_eq!(rows[1].id, "42_9");
+    assert_eq!(rows[1].details.stdout, "/out/42_9");
+    assert!(rows[1].details.stderr.is_empty());
+    assert_eq!(rows[1].started, 0);
+    assert_eq!(queue(output, "array").0.len(), 1);
+    for pattern in ["none", "relative", "/log/%t", "/%04j", "/log/%"] {
+        assert!(queue_path(pattern, "1", "job").is_empty());
+    }
+}
+
+#[test]
+fn cached_log_reads_quote_paths_and_retry_missing_files_once() {
+    let path = std::env::temp_dir().join(format!("lens-{}-' test.log", std::process::id()));
+    fs::write(&path, "path=/not-a-header\nbody").unwrap();
+    let path = path.to_str().unwrap();
+    let run = |cached| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "scontrol() {{ echo lookup >&2; printf 'StdOut=%s\\n' \"$ACTUAL\"; }}\n{}",
+                log_command("42_9", false, Some(cached)).unwrap()
+            ))
+            .env("ACTUAL", path)
+            .output()
+            .unwrap()
+    };
+    let out = run(path);
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert_eq!(out.stdout, b"cached\npath=/not-a-header\nbody");
+    let out = run("/missing/task.log");
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("path={path}\npath=/not-a-header\nbody")
+    );
+    fs::remove_file(path).unwrap();
 }

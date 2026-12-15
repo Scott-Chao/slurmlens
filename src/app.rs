@@ -19,10 +19,7 @@ use crate::{
     slurm::{self, Job},
 };
 use ratatui::{crossterm::event::KeyCode, widgets::TableState};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 /// The single active dashboard page. Both rendering and polling use this value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,8 +102,7 @@ pub(super) struct App {
     resources: resources::Resources,
     activity: activity::Activity,
     inspection: Option<JobsPosition>,
-    /// Cached log paths keyed by full job ID and stream. The boolean selects stderr.
-    paths: HashMap<(String, bool), String>,
+    paths: crate::paths::Cache,
     table: TableState,
     /// Visible rows of the focused list, excluding borders and the column header.
     list_page: u16,
@@ -114,8 +110,12 @@ pub(super) struct App {
     count: u16,
     pending_g: bool,
     queue: Refresh,
+    skip_queue_paths: bool,
     stderr: bool,
     preview: String,
+    /// Last known submission for the selected JobID, for reading continuity only.
+    /// Path lookups still use the timestamp in the job snapshot.
+    log_submission: Option<(String, i64)>,
     preview_reader: Reader,
     log_view: crate::log::LogView,
     raw_log: bool,
@@ -208,16 +208,21 @@ impl App {
     fn replace(&mut self, jobs: Vec<Job>) {
         let old = self.selected();
         let index = old.and_then(|old| jobs.iter().position(|job| job.id == old.id));
-        let keep_log = old
-            .zip(index)
-            .is_some_and(|(old, i)| old.state != "PENDING" && jobs[i].state != "PENDING");
-        let finished = old
-            .zip(index)
-            .is_some_and(|(old, i)| old.end.is_empty() && !jobs[i].end.is_empty());
+        let matched = old.zip(index.map(|i| &jobs[i]));
+        let keep_log = matched.is_some_and(|(old, new)| {
+            let prior_submit = self
+                .log_submission
+                .as_ref()
+                .filter(|(id, _)| *id == old.id)
+                .map_or(old.submitted, |(_, at)| *at);
+            (new.submitted == 0 || prior_submit == 0 || new.submitted == prior_submit)
+                && old.state != "PENDING"
+                && new.state != "PENDING"
+        });
+        let finished = matched.is_some_and(|(old, new)| old.end.is_empty() && !new.end.is_empty());
+        let changed_key = matched.is_some_and(|(old, new)| old.submitted != new.submitted);
         if self.details.is_some()
-            && old
-                .zip(index)
-                .is_none_or(|(old, i)| old.state != jobs[i].state)
+            && matched.is_none_or(|(old, new)| old.state != new.state || changed_key)
         {
             self.open_details();
         }
@@ -234,14 +239,38 @@ impl App {
         if !keep_log || switch {
             self.stderr = failed;
             self.schedule_preview();
-        } else if finished {
-            self.log.request(Duration::ZERO);
+        } else {
+            self.remember_submission();
+            if changed_key && self.log.pending() {
+                // Do not attribute a response launched under the old cache key to the new one.
+                self.log.cancel();
+                self.log.request(Duration::ZERO);
+            } else if finished {
+                self.log.request(Duration::ZERO);
+            }
+        }
+    }
+
+    fn remember_submission(&mut self) {
+        let Some(job) = self.selected() else {
+            self.log_submission = None;
+            return;
+        };
+        if job.submitted > 0 {
+            self.log_submission = Some((job.id.clone(), job.submitted));
+        } else if self
+            .log_submission
+            .as_ref()
+            .is_some_and(|(id, _)| *id != job.id)
+        {
+            self.log_submission = None;
         }
     }
 
     /// Cancel stale work and debounce the next read. Pending jobs show their scheduling reason
     /// without querying log paths.
     fn schedule_preview(&mut self) {
+        self.remember_submission();
         // Changing jobs or streams cancels the previous query and its timer.
         self.preview_reader = Reader::default();
         self.log = Refresh::default();
@@ -308,12 +337,11 @@ impl App {
         self.details = None;
         self.filter.clear();
         self.merge();
-        if waiting && !self.jobs.iter().any(|job| job.id == id) {
-            self.jobs.push(Job {
-                id: id.clone(),
-                state: "ACCOUNTING".into(),
-                ..Default::default()
-            });
+        if waiting
+            && !self.jobs.iter().any(|job| job.id == id)
+            && let Some(job) = self.activity.waiting_job(&id)
+        {
+            self.jobs.push(job);
         }
         if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             self.table.select(Some(index));

@@ -109,7 +109,7 @@ impl App {
     pub(crate) fn demo() -> Self {
         let mut app = App::default();
         let (queue, history) = snapshots();
-        (app.live, app.resources.usage) = slurm::queue(&queue, "");
+        (app.live, app.resources.usage, _) = slurm::queue(&queue, "");
         app.recent = slurm::history_at(&history, "", UtcOffset::UTC);
         app.resources.catalog = Catalog::parse(CATALOG);
         app.resources.nodes.summary = gpu::summarize(NODES);
