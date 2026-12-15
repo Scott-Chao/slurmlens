@@ -128,8 +128,13 @@ fn render(input: &str, raw: bool) -> Vec<Line<'static>> {
 /// Accents are limited to markers. Leave message bodies, metrics and paths alone.
 fn highlight(span: Span<'static>, out: &mut Vec<Span<'static>>) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        let time = r"(?:\d{4}-\d\d-\d\d[ T])?\d\d:\d\d:\d\d(?:[.,]\d+)?";
-        let muted = format!(r"(?P<muted>^(?:\[{time}\]|{time})|\b(?:DEBUG|INFO)\b)");
+        // Dated timestamps also occur after log levels, rank prefixes and
+        // launcher messages. Restrict bare clocks to avoid matching PCI IDs.
+        let clock = r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?";
+        let date = r"(?:\d{4}[-/]\d\d[-/]\d\d|\d\d/\d\d/\d{4}|\d\d-\d\d|[IWEF]\d{4})";
+        let muted = format!(
+            r"(?P<muted>\[(?:{date}[ T])?{clock}\]|\b{date}[ T]{clock}\b|^{clock}\b|\b(?:DEBUG|INFO)\b)"
+        );
         Regex::new(
             &[
                 muted.as_str(),
@@ -217,5 +222,30 @@ fn mute_training_timestamps_without_coloring_metrics() {
         assert_eq!(line.spans[2].style.fg, Some(BLUE));
         assert_eq!(line.spans[3].style.fg, None);
         assert_eq!(line.spans.len(), 4);
+    }
+}
+
+#[test]
+fn recognize_dated_clocks_inside_launcher_and_worker_logs() {
+    for (prefix, stamp) in [
+        ("\x1b[32m(worker)\x1b[0m INFO ", "12-15 11:20:30"),
+        ("[rank0]:[", "W1215 11:20:30.123456789"),
+        ("started ", "2026-12-15T11:20:30+08:00"),
+        ("start=", "2026-12-15T11:20:30+0800"),
+        ("", "[2026-12-15T11:20:30Z]"),
+        ("", "2026/12/15 11:20:30"),
+        ("", "12/15/2026 11:20:30"),
+    ] {
+        let lines = render(&format!("{prefix}{stamp} message"), false);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|s| s.content == stamp && s.style.fg == Some(MUTED)),
+            "{stamp}"
+        );
+    }
+    for line in render("GPU0: 0000:00:00.0\n0000:00:00.0", false) {
+        assert_eq!(line.spans[0].style.fg, None);
     }
 }
