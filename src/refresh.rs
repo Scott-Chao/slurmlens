@@ -61,6 +61,16 @@ impl Refresh {
         interval: u32,
         start: impl FnOnce() -> io::Result<Query>,
     ) -> Option<io::Result<String>> {
+        self.poll_with(interval, start, Ok)
+    }
+
+    /// A successful command is not a successful refresh until its payload is usable.
+    pub fn poll_with<T>(
+        &mut self,
+        interval: u32,
+        start: impl FnOnce() -> io::Result<Query>,
+        validate: impl FnOnce(String) -> io::Result<T>,
+    ) -> Option<io::Result<T>> {
         let result = if self.due.is_some_and(|due| due <= Instant::now()) {
             self.due = None;
             match start() {
@@ -72,7 +82,8 @@ impl Refresh {
             }
         } else {
             Query::poll(&mut self.query)?
-        };
+        }
+        .and_then(validate);
 
         match &result {
             Ok(_) => {

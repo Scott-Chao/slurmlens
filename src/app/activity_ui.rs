@@ -138,7 +138,9 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
     let partial = a.since() < a.floor();
     let mut info = Line::from(" ".to_owned());
     if a.baseline.is_none() {
-        if !app.queue.error.is_empty() || !app.history.error.is_empty() {
+        if a.history_at > 0 {
+            info.push_span("Known history · last-visit comparison pending".fg(AMBER));
+        } else if !app.queue.error.is_empty() || !app.history.error.is_empty() {
             info.push_span("Comparison unavailable · Tab to view jobs".fg(AMBER));
         } else {
             info.push_span("Loading queue and accounting…".fg(MUTED));

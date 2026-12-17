@@ -1,7 +1,7 @@
 //! Derive events from queue and accounting snapshots, including late arrivals.
 
 use crate::{
-    slurm::Job,
+    slurm::{self, Job},
     visits::{self, Active, Scope, Visit},
 };
 use ratatui::widgets::TableState;
@@ -85,34 +85,63 @@ pub struct Activity {
     observed: Visit,
 }
 
-impl Activity {
-    /// The first response includes the remote identity. Only commit it after
-    /// validating the clock, so a malformed response can be retried in full.
-    pub fn history_header<'a>(&mut self, output: &'a str) -> Option<(&'a str, UtcOffset)> {
-        let (identity, output) = if self.scope.cluster.is_empty() {
+pub struct HistoryHeader {
+    at: i64,
+    pub offset: UtcOffset,
+    identity: Option<(String, String)>,
+}
+
+impl HistoryHeader {
+    /// Reading a header is side-effect free: the caller still has to validate the rows.
+    pub fn parse(output: &str, with_identity: bool) -> Option<(Self, &str)> {
+        let (identity, output) = if with_identity {
             let (line, rest) = output.split_once('\n')?;
-            (Some(line.split_once('|')?), rest)
+            let (user, cluster) = line.split_once('|')?;
+            if cluster.contains('|') {
+                return None;
+            }
+            (Some((user.into(), cluster.into())), rest)
         } else {
             (None, output)
         };
         let (stamp, body) = output.split_once('\n')?;
         let (clock, zone) = stamp.split_once('|')?;
-        let at = clock.parse::<i64>().ok().filter(|v| *v > 0)?;
-        // Remote date +%z yields a signed HHMM offset, including half-hour zones.
-        if zone.len() != 5 || !zone.starts_with(['+', '-']) {
+        let at = slurm::epoch(clock);
+        if at == 0 || zone.len() != 5 || !zone.starts_with(['+', '-']) {
             return None;
         }
+        // Remote date +%z yields a signed HHMM offset, including half-hour zones.
         let z: i32 = zone.parse().ok()?;
         if !(-2359..=2359).contains(&z) || (z % 100).abs() >= 60 {
             return None;
         }
         let offset = UtcOffset::from_whole_seconds((z / 100 * 60 + z % 100) * 60).ok()?;
-        if let Some((user, cluster)) = identity {
-            self.scope.user = user.into();
-            self.scope.cluster = cluster.into();
+        Some((
+            Self {
+                at,
+                offset,
+                identity,
+            },
+            body,
+        ))
+    }
+}
+
+impl Activity {
+    pub fn commit_history_header(&mut self, header: HistoryHeader) {
+        if let Some((user, cluster)) = header.identity {
+            self.scope.user = user;
+            self.scope.cluster = cluster;
         }
-        self.offset = Some(offset);
-        self.history_at = at;
+        self.offset = Some(header.offset);
+        self.history_at = header.at;
+    }
+
+    #[cfg(test)]
+    pub fn history_header<'a>(&mut self, output: &'a str) -> Option<(&'a str, UtcOffset)> {
+        let (header, body) = HistoryHeader::parse(output, self.scope.cluster.is_empty())?;
+        let offset = header.offset;
+        self.commit_history_header(header);
         Some((body, offset))
     }
 
@@ -287,28 +316,50 @@ impl Activity {
     /// records. Rolling windows use event time even for previously seen jobs. Restore selection
     /// by job ID, event kind and timestamp after sorting.
     pub fn rebuild(&mut self, live: &[Job], history: &[Job]) {
-        let Some(base) = &self.baseline else { return };
-        let since = base.last_visit;
+        let base = self.baseline.as_ref();
+        if base.is_none() && self.history_at == 0 {
+            return;
+        }
+        let since = self.since();
         let now = self.queue_at.max(self.history_at);
         let floor = self.floor();
-        let start = self.hours.map(|hours| now - hours * 3600);
+        // Before a complete first pair we can show known history, not a comparison
+        // with the last visit or a "new since then" badge.
+        let start = self
+            .hours
+            .map(|hours| now - hours * 3600)
+            .or_else(|| base.is_none().then_some(floor));
+        let live = if base.is_some() { live } else { &[] };
         // The tab badge always reports new failures, independently of the viewed window.
         let mut new_failures = BTreeSet::new();
         let selected = self.selected().map(|e| (e.id.clone(), e.kind, e.at));
         let mut events = Vec::new();
         let mut seen = BTreeSet::new();
         let mut incomplete = false;
+        let accounted: BTreeSet<_> = history
+            .iter()
+            .filter(|job| job.submitted > 0 && job.ended > 0)
+            .map(|job| (job.id.as_str(), job.submitted))
+            .collect();
         let waiting = self
             .observed
             .active
             .iter()
+            .filter(|(id, entry)| !accounted.contains(&(id.as_str(), entry.submit)))
             .filter_map(|(id, entry)| Self::accounting_job(id, entry))
             .collect::<Vec<_>>();
-        for job in live.iter().chain(history).chain(&waiting) {
-            let old = base.active.get(&job.id).filter(|_| start.is_none());
+        let live = live.iter().filter(|job| {
+            // An older queue row cannot change the evidence from a final record
+            // of that same submission. The Jobs list keeps its live-first order.
+            !accounted.contains(&(job.id.as_str(), job.submitted))
+        });
+        for job in live.chain(history).chain(&waiting) {
+            let old = base
+                .and_then(|b| b.active.get(&job.id))
+                .filter(|_| start.is_none());
             let ended = job.ended;
-            let recorded = base.ended.get(&job.id) == Some(&ended);
-            if ended > 0 && ended >= floor && !recorded && job.failed() {
+            let recorded = base.is_some_and(|b| b.ended.get(&job.id) == Some(&ended));
+            if base.is_some() && ended > 0 && ended >= floor && !recorded && job.failed() {
                 new_failures.insert((job.id.as_str(), ended));
             }
             if ended > 0 && ((start.is_none() && recorded) || ended < start.unwrap_or(floor)) {
@@ -364,6 +415,9 @@ impl Activity {
             emit(kind, ended, ended <= since);
         }
         for (id, active) in &self.observed.active {
+            if accounted.contains(&(id.as_str(), active.submit)) {
+                continue;
+            }
             if let Some(at) = active
                 .missing_since
                 .filter(|at| start.is_none_or(|from| *at >= from))

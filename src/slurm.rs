@@ -67,6 +67,8 @@ pub struct Job {
     pub started: i64,
     /// Unix seconds used for comparisons independently of the formatted end time.
     pub ended: i64,
+    /// When this row was observed in the queue, including incomplete responses.
+    pub queue_at: i64,
 }
 
 /// Additional fields from the controller or the accounting record retained after a job leaves
@@ -194,19 +196,40 @@ impl QueueFormat {
     }
 }
 
-/// Decode the queue body after its timestamp. Return prefix-matching rows and usage counters
-/// computed before filtering.
-pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, QueueFormat) {
+pub struct QueueRows {
+    pub jobs: Vec<Job>,
+    pub usage: crate::resources::Usage,
+    pub format: QueueFormat,
+    pub malformed: usize,
+}
+
+fn job_id(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'_' || b == b'+')
+}
+
+fn job_state(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+/// Decode queue rows independently. Resource usage spans accounts/jobs outside the name
+/// prefix, so a malformed row affects coverage even if the other rows do not match it.
+pub fn queue_rows(output: &str, prefix: &str) -> QueueRows {
     let (format, rows) = QueueFormat::split(output);
-    let mut usage = crate::resources::Usage {
-        prefix: prefix.into(),
-        complete: format != QueueFormat::Basic,
-        ..Default::default()
+    let mut snapshot = QueueRows {
+        jobs: Vec::new(),
+        usage: crate::resources::Usage {
+            prefix: prefix.into(),
+            complete: format != QueueFormat::Basic,
+            ..Default::default()
+        },
+        format,
+        malformed: 0,
     };
-    let jobs = rows
-        .lines()
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
+    for line in rows.lines().filter(|line| !line.trim().is_empty()) {
+        let row = (|| {
             let mut fields = line.splitn(format.fields(), '|').map(str::trim);
             let id = fields.next()?;
             let state = fields.next()?;
@@ -260,9 +283,11 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, 
             } else {
                 tail
             };
-            // QoS user limits span accounts and jobs outside the configured name prefix.
-            usage.record(state, name, account, qos, tres);
-            name.starts_with(prefix).then(|| Job {
+            if !job_id(id) || !job_state(state) || name.is_empty() {
+                return None;
+            }
+            snapshot.usage.record(state, name, account, qos, tres);
+            Some(name.starts_with(prefix).then(|| Job {
                 id: id.into(),
                 state: state.into(),
                 time: time.into(),
@@ -272,10 +297,21 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, 
                 started,
                 details,
                 ..Default::default()
-            })
-        })
-        .collect();
-    (jobs, usage, format)
+            }))
+        })();
+        match row {
+            Some(job) => snapshot.jobs.extend(job),
+            None => snapshot.malformed += 1,
+        }
+    }
+    snapshot.usage.complete &= snapshot.malformed == 0;
+    snapshot
+}
+
+/// The Demo uses the same parser with known complete fixtures.
+pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, QueueFormat) {
+    let rows = queue_rows(output, prefix);
+    (rows.jobs, rows.usage, rows.format)
 }
 
 #[cfg(test)]
@@ -293,7 +329,7 @@ impl Job {
     }
 }
 
-fn epoch(value: &str) -> i64 {
+pub(crate) fn epoch(value: &str) -> i64 {
     value
         .parse::<i64>()
         .ok()
@@ -321,16 +357,57 @@ pub fn history(output: &str, prefix: &str) -> Vec<Job> {
     history_at(output, prefix, time::UtcOffset::UTC)
 }
 
-/// Parse accounting rows with the same job prefix as the queue. Preserve epoch values for
-/// ordering while formatting timestamps for display.
+/// The Demo uses the same parser with known complete fixtures.
 pub fn history_at(output: &str, prefix: &str, offset: time::UtcOffset) -> Vec<Job> {
-    let mut jobs: Vec<_> = output
-        .lines()
-        .filter_map(|line| {
+    history_rows(output, prefix, offset).0
+}
+
+fn accounting_time(value: &str, offset: time::UtcOffset) -> Option<i64> {
+    let t = epoch(value);
+    if t > 0 {
+        return Some(t);
+    }
+    // Some sites return the default ISO local time even with SLURM_TIME_FORMAT.
+    let (date, clock) = value.split_once('T')?;
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let date = time::Date::from_calendar_date(
+        year.parse().ok()?,
+        time::Month::try_from(month.parse::<u8>().ok()?).ok()?,
+        day.parse().ok()?,
+    )
+    .ok()?;
+    let t = date
+        .with_hms(
+            hour.parse().ok()?,
+            minute.parse().ok()?,
+            second.parse().ok()?,
+        )
+        .ok()?
+        .assume_offset(offset)
+        .unix_timestamp();
+    (t > 0).then_some(t)
+}
+
+/// Separate final records, valid nonterminal rows, and malformed input. A running job may
+/// have an estimated End; that does not make it an accounting event.
+pub fn history_rows(output: &str, prefix: &str, offset: time::UtcOffset) -> (Vec<Job>, usize) {
+    let mut jobs = Vec::new();
+    let mut malformed = 0;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let row = (|| {
             let mut fields = line.splitn(13, '|').map(str::trim);
+            let id = fields.next()?;
+            let state = fields
+                .next()?
+                .split_whitespace()
+                .next()?
+                .trim_end_matches('+');
             let mut job = Job {
-                id: fields.next()?.into(),
-                state: fields.next()?.split_whitespace().next()?.into(),
+                id: id.into(),
+                state: state.into(),
                 time: fields.next()?.into(),
                 node: fields.next()?.into(),
                 end: fields.next()?.into(),
@@ -347,8 +424,48 @@ pub fn history_at(output: &str, prefix: &str, offset: time::UtcOffset) -> Vec<Jo
                 name: fields.next()?.into(),
                 ..Job::default()
             };
+            if !job_id(id) || !job_state(state) || job.name.is_empty() {
+                return None;
+            }
+            let ended = accounting_time(&job.end, offset);
+            let missing_end = matches!(
+                job.end.as_str(),
+                "" | "0" | "Unknown" | "N/A" | "None" | "(null)"
+            );
+            if ended.is_none() && !missing_end {
+                return None;
+            }
+            if matches!(
+                state,
+                "PENDING"
+                    | "CONFIGURING"
+                    | "RUNNING"
+                    | "COMPLETING"
+                    | "SUSPENDED"
+                    | "STOPPED"
+                    | "RESIZING"
+                    | "STAGE_OUT"
+                    | "SIGNALING"
+                    | "REQUEUED"
+                    | "REQUEUE_FED"
+                    | "REQUEUE_HOLD"
+                    | "RESV_DEL_HOLD"
+            ) {
+                return Some(None);
+            }
+            let Some(ended) = ended else {
+                // Known terminal states need a usable End. Unknown states with no End
+                // can be other nonterminal states on different Slurm versions.
+                return if job.failed()
+                    || matches!(state, "CANCELLED" | "COMPLETED" | "DEADLINE" | "REVOKED")
+                {
+                    None
+                } else {
+                    Some(None)
+                };
+            };
             let convert = |s: &mut String| {
-                let t = epoch(s);
+                let t = accounting_time(s, offset).unwrap_or_default();
                 if t > 0 {
                     *s = timestamp(t, offset);
                 }
@@ -356,12 +473,17 @@ pub fn history_at(output: &str, prefix: &str, offset: time::UtcOffset) -> Vec<Jo
             };
             job.submitted = convert(&mut job.details.submit);
             job.started = convert(&mut job.details.start);
-            job.ended = convert(&mut job.end);
-            (job.end.contains('T') && job.name.starts_with(prefix)).then_some(job)
-        })
-        .collect();
-    jobs.sort_by(|a, b| b.end.cmp(&a.end));
-    jobs
+            job.ended = ended;
+            job.end = timestamp(ended, offset);
+            Some(job.name.starts_with(prefix).then_some(job))
+        })();
+        match row {
+            Some(job) => jobs.extend(job),
+            None => malformed += 1,
+        }
+    }
+    jobs.sort_by_key(|job| std::cmp::Reverse(job.ended));
+    (jobs, malformed)
 }
 
 /// Validate the job ID before embedding it in a remote shell command.
@@ -443,24 +565,15 @@ impl<'a> Connection<'a> {
     }
 
     fn spawn(&self, command: &str, log: bool) -> io::Result<Query> {
-        let mut child = self
-            .ssh()
-            .args([
-                "-oControlMaster=auto",
-                "-oControlPersist=5m",
-                "--",
-                self.host,
-                command,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        Ok(Query {
-            stdout: drain(child.stdout.take().unwrap(), log),
-            stderr: drain(child.stderr.take().unwrap(), false),
-            ssh: Ssh(child),
-            started: Instant::now(),
-        })
+        let mut ssh = self.ssh();
+        ssh.args([
+            "-oControlMaster=auto",
+            "-oControlPersist=5m",
+            "--",
+            self.host,
+            command,
+        ]);
+        Query::spawn(ssh, log)
     }
 }
 
@@ -511,6 +624,24 @@ pub struct Query {
 }
 
 impl Query {
+    fn spawn(mut command: Command, log: bool) -> io::Result<Self> {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            stdout: drain(child.stdout.take().unwrap(), log),
+            stderr: drain(child.stderr.take().unwrap(), false),
+            ssh: Ssh(child),
+            started: Instant::now(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn local(command: Command) -> io::Result<Self> {
+        Self::spawn(command, true)
+    }
+
     /// Leave unfinished work in the slot. Take it on completion or after 15 seconds, returning
     /// stdout on success or the first diagnostic on failure.
     pub fn poll(slot: &mut Option<Self>) -> Option<io::Result<String>> {
@@ -639,4 +770,38 @@ fn cached_log_reads_quote_paths_and_retry_missing_files_once() {
         format!("path={path}\npath=/not-a-header\nbody")
     );
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn queue_coverage_distinguishes_valid_empty_and_mixed_rows() {
+    for empty in ["", "\n", "--paths--\n\n", "--timed--\n", "--jobs-only--\n"] {
+        let rows = queue_rows(empty, "");
+        assert!(rows.jobs.is_empty());
+        assert_eq!(rows.malformed, 0);
+    }
+    let mixed = "7|RUNNING|0:20|n1|lab|q|cpu=2|one\n8|PENDING|0:00";
+    let rows = queue_rows(mixed, "unused-prefix");
+    assert!(rows.jobs.is_empty());
+    assert_eq!(rows.usage.by_qos["q"].jobs, 1);
+    assert!(!rows.usage.complete);
+    assert_eq!(rows.malformed, 1);
+}
+
+#[test]
+fn accounting_keeps_finished_rows_separate_from_nonterminal_and_truncated_rows() {
+    let body = "1|RUNNING|2|n|105000|0:0|p|90000|91000|1||/work|one\n\
+        2|PENDING|0||Unknown|0:0|p|92000|Unknown|1||/work|two\n\
+        3|FAILED|1|n|103000|1:0|p|90000|91000|1||/work|three\n\
+        4|CANCELLED by 100|1|n|2026-12-11T12:00:00|0:0|p|90000|91000|1||/work|four\n\
+        5|FAILED|1|n|Invalid|1:0|p|94000|95000|1||/work|five\n\
+        7|RUNNING|0\n";
+    let (rows, malformed) = history_rows(body, "", time::UtcOffset::UTC);
+    assert_eq!(
+        rows.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+        ["4", "3"]
+    );
+    assert_eq!(malformed, 2);
+    let (rows, malformed) = history_rows("\n", "", time::UtcOffset::UTC);
+    assert!(rows.is_empty());
+    assert_eq!(malformed, 0);
 }

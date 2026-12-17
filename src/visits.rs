@@ -100,7 +100,16 @@ pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
     Ok(old)
 }
 
-pub fn lock(dir: &Path, name: &str) -> io::Result<fs::File> {
+pub struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrently spawned child can still hold the descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(dir: &Path, name: &str) -> io::Result<Lock> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -113,7 +122,7 @@ pub fn lock(dir: &Path, name: &str) -> io::Result<fs::File> {
         .mode(0o600)
         .open(dir.join(format!("{name}.lock")))?;
     lock.try_lock()?;
-    Ok(lock)
+    Ok(Lock(lock))
 }
 
 pub fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
