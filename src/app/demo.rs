@@ -187,8 +187,14 @@ impl App {
         };
         let data = details_for(job);
         if log {
-            self.preview = log_for(job, self.stderr);
-            self.log.updated = "09:00:00".into();
+            match log_for(job, self.stderr) {
+                Ok(text) => {
+                    self.preview = text;
+                    self.log.updated = "09:00:00".into();
+                    self.log.error.clear();
+                }
+                Err(error) => self.log.error = error.into(),
+            }
         }
         if let Some(view) = &mut self.details {
             view.refresh.cancel();
@@ -226,9 +232,9 @@ fn details_for(job: &Job) -> slurm::Details {
     data
 }
 
-fn log_for(job: &Job, stderr: bool) -> String {
+fn log_for(job: &Job, stderr: bool) -> Result<String, &'static str> {
     if job.state == "ACCOUNTING" {
-        return "Awaiting accounting · log path unavailable".into();
+        return Err("Awaiting accounting · log path unavailable");
     }
     if stderr {
         let message = match job.state.as_str() {
@@ -237,9 +243,9 @@ fn log_for(job: &Job, stderr: bool) -> String {
             }
             "OUT_OF_MEMORY" => "slurmstepd: error: Detected 1 oom_kill event",
             "TIMEOUT" => "slurmstepd: CANCELLED DUE TO TIME LIMIT",
-            _ => "Empty log · e switches stream",
+            _ => return Ok(String::new()),
         };
-        return format!("Job {} · stderr\n{message}", job.id);
+        return Ok(format!("Job {} · stderr\n{message}", job.id));
     }
     let mut text = format!("Job {} · {}\n", job.id, job.name);
     if job.id == "84200" {
@@ -255,7 +261,7 @@ fn log_for(job: &Job, stderr: bool) -> String {
             ).unwrap();
         }
         text.push_str("[rank 0] \x1b[1mCheckpoint saved\x1b[0m  /demo/encoder/step-64.pt\nWARNING: validation cache is nearly full\nValidation: 20%|██        | 20/100\rValidation: 64%|██████▍   | 64/100 [00:32<00:18, 2.00it/s]");
-        return text;
+        return Ok(text);
     }
     let count = match job.state.as_str() {
         "COMPLETED" => 100,
@@ -273,5 +279,5 @@ fn log_for(job: &Job, stderr: bool) -> String {
         )
         .unwrap();
     }
-    text
+    Ok(text)
 }

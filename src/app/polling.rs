@@ -291,27 +291,12 @@ impl App {
             let command = slurm::log_command(&job.id, self.stderr, cached, exact_run)?;
             connection.start_log(&command)
         }) {
-            match result {
-                Ok(text) => {
-                    let (header, body) = text.split_once('\n').unwrap_or(("", &text));
-                    if let Some(path) = header.strip_prefix("path=") {
-                        self.paths.confirm(job, self.stderr, path, at);
-                    }
-                    self.preview = if body.is_empty() {
-                        "Empty log · e switches stream".into()
-                    } else {
-                        body.to_owned()
-                    };
+            if let Ok(text) = result {
+                let (header, body) = text.split_once('\n').unwrap_or(("", &text));
+                if let Some(path) = header.strip_prefix("path=") {
+                    self.paths.confirm(job, self.stderr, path, at);
                 }
-                Err(_) if self.log.updated.is_empty() => {
-                    self.preview =
-                        if historical && self.log.error.to_lowercase().contains("invalid job") {
-                            "Log path unavailable · job no longer in the controller".into()
-                        } else {
-                            self.log.error.clone()
-                        };
-                }
-                Err(_) => {}
+                self.preview = body.to_owned();
             }
             changed = true;
         }

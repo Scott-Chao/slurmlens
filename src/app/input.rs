@@ -246,9 +246,12 @@ impl App {
             }
             KeyCode::Char('q') => return ControlFlow::Break(()),
             KeyCode::Char('e' | 'o') if self.selected().is_some() => {
-                self.details = None;
-                self.stderr = key == KeyCode::Char('e') && !self.stderr;
-                self.schedule_preview();
+                let stderr = key == KeyCode::Char('e') && !self.stderr;
+                if stderr != self.stderr {
+                    self.details = None;
+                    self.stderr = stderr;
+                    self.schedule_preview();
+                }
             }
             code => {
                 if let Some(reader) = &mut self.reader {

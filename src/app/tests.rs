@@ -31,7 +31,7 @@ fn new_selection_clears_the_previous_log() {
     app.move_by(1);
     assert!(!app.stderr);
     assert!(app.log.wait().is_none());
-    assert_eq!(app.preview, "Waiting · Priority");
+    assert!(app.preview.is_empty());
     app.refresh();
     assert!(app.log.wait().is_none());
     app.replace(slurm::jobs("2|RUNNING|0|n|same", ""));
@@ -402,6 +402,7 @@ fn vim_scrolling_targets_details_and_reader_without_triggering_plain_keys() {
     ctrl(&mut app, 'd');
     assert_eq!(app.details.as_ref().unwrap().scroll, 4);
     app.details = None;
+    app.preview = "gg in the log".into();
     app.reader = Some(Reader {
         page: 8,
         bottom: 30,
@@ -537,7 +538,8 @@ fn losing_queue_timestamp_preserves_the_reading_position_not_the_cache_key() {
                 .paused
                 .is_none()
         );
-        assert_eq!(app.preview, "Loading…");
+        assert!(app.preview.is_empty());
+        assert!(app.log.wait().is_some());
         assert!(app.details.as_ref().unwrap().data.stdout.is_empty());
         assert!(app.paths.get(app.selected().unwrap()).is_none());
     }
@@ -634,4 +636,87 @@ fn conflicting_later_queue_row_ends_the_historical_inspection() {
     assert_eq!(app.selected().unwrap().submitted, 100_088);
     assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
     assert_eq!(app.tab, Tab::Activity);
+}
+
+#[test]
+fn ending_a_job_replaces_the_inflight_tail_without_breaking_paused_reading() {
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::{process::Command, thread, time::Instant};
+
+    let mut app = App {
+        live: slurm::queue(
+            "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060|trial",
+            "",
+        )
+        .0,
+        ..App::default()
+    };
+    app.merge();
+    app.show_tab(Tab::Jobs);
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+    app.preview = (0..25).map(|i| format!("old output {i}\n")).collect();
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal
+        .draw(|frame| ui::draw(frame, "offline", &mut app))
+        .unwrap();
+    assert!(app.handle_key(KeyCode::Home.into()).is_continue());
+    assert_eq!(app.reader.as_ref().unwrap().paused.as_ref().unwrap().0, 0);
+
+    // An earlier tail is still running when accounting confirms the job ended.
+    app.log.request(Duration::ZERO);
+    assert!(
+        app.log
+            .poll(0, || {
+                let mut sleep = Command::new("sleep");
+                sleep.arg("10");
+                slurm::Query::local(sleep)
+            })
+            .is_none()
+    );
+    assert!(app.log.wait().unwrap() > Duration::ZERO);
+    app.live.clear();
+    app.merge();
+    app.recent = slurm::history(
+        "21|FAILED|1|n|100085|1:0|p|100050|100060|1||/work|trial",
+        "",
+    );
+    app.merge();
+    assert_eq!(app.log.wait(), Some(Duration::ZERO));
+    assert!(!app.stderr);
+
+    // Supply a local response for the already scheduled read. Tick consumes
+    // it through the same polling and rendering paths as the real dashboard.
+    assert!(
+        app.log
+            .poll(0, || {
+                let mut printf = Command::new("printf");
+                printf.arg("cached\nlast line\n");
+                slurm::Query::local(printf)
+            })
+            .is_none()
+    );
+    let connection = slurm::Connection::new("offline-test").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.preview != "last line\n" && Instant::now() < deadline {
+        app.tick(&connection, &Config::default());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.preview, "last line\n");
+    let mut screen = |app: &mut App| {
+        terminal
+            .draw(|frame| ui::draw(frame, "offline", app))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    assert!(screen(&mut app).contains("old output 0"));
+    assert!(!screen(&mut app).contains("last line"));
+    assert!(app.handle_key(KeyCode::Char('G').into()).is_continue());
+    assert!(screen(&mut app).contains("last line"));
+    assert!(app.log.wait().is_none());
 }

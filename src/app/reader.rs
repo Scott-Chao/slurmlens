@@ -84,6 +84,7 @@ impl Reader {
     /// readable until the user explicitly returns to the live tail.
     pub(super) fn read_key(&mut self, key: KeyCode, latest: &str) -> bool {
         use KeyCode::*;
+        let has_snapshot = self.has_snapshot(latest);
         let view = &mut self.view;
         if let Some(find) = &mut view.find {
             if key == Esc {
@@ -119,7 +120,7 @@ impl Reader {
             }
         }
         match key {
-            Char('/') => {
+            Char('/') if has_snapshot => {
                 self.paused
                     .get_or_insert_with(|| (self.bottom, latest.to_owned()));
                 view.find = Some(Find {
@@ -129,7 +130,7 @@ impl Reader {
             }
             Char('w') => view.no_wrap = !view.no_wrap,
             Left if view.left > 0 => view.left = view.left.saturating_sub(8),
-            Right if view.left < view.max_left => {
+            Right if has_snapshot && view.left < view.max_left => {
                 self.paused
                     .get_or_insert_with(|| (self.bottom, latest.to_owned()));
                 view.left = (view.left + 8).min(view.max_left);
@@ -719,6 +720,138 @@ mod tests {
         key(&mut app, Char('w'));
         assert!(screen(&mut app, 52).contains("MARK"));
         assert_eq!(app.reader.as_ref().unwrap().paused.as_ref().unwrap().0, 2);
+    }
+
+    fn find(app: &mut App, pattern: &str) {
+        key(app, Char('/'));
+        for c in pattern.chars() {
+            key(app, Char(c));
+        }
+        key(app, Enter);
+    }
+
+    fn fail_log_read(app: &mut App, error: &str) {
+        app.log.request(std::time::Duration::ZERO);
+        assert!(
+            app.log
+                .poll(0, || Err(std::io::Error::other(error)))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    fn assert_status_without_snapshot(app: &mut App, status: &str) {
+        assert!(screen(app, 96).contains(status));
+        for code in [Char('/'), PageUp, Home, Right] {
+            key(app, code);
+        }
+        let reader = app.reader.as_ref().unwrap();
+        assert!(
+            reader.paused.is_none() && reader.view.find.is_none(),
+            "{status}"
+        );
+        assert!(!screen(app, 96).contains("PAUSED"));
+    }
+
+    #[test]
+    fn search_before_the_first_log_does_not_freeze_loading_or_a_read_error() {
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        key(&mut app, Enter);
+        assert_status_without_snapshot(&mut app, "Loading…");
+        fail_log_read(&mut app, "Temporary read failure");
+        assert_status_without_snapshot(&mut app, "Temporary read failure");
+
+        app.log.request(std::time::Duration::ZERO);
+        assert!(app.tick_demo());
+        let body = screen(&mut app, 96);
+        assert!(body.contains("Checkpoint saved") && !body.contains("PAUSED"));
+        assert!(!body.contains("Loading…") && !body.contains("Temporary read failure"));
+    }
+
+    #[test]
+    fn waiting_and_empty_log_statuses_are_not_searchable() {
+        let mut pending = App::default();
+        pending.replace(crate::slurm::jobs("1|PENDING|0|Priority|job", ""));
+        pending.show_tab(Tab::Jobs);
+        key(&mut pending, Enter);
+        assert_status_without_snapshot(&mut pending, "Waiting · Priority");
+
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        key(&mut app, Enter);
+        key(&mut app, Char('e'));
+        assert!(app.stderr && app.tick_demo());
+        assert_status_without_snapshot(&mut app, "Empty log · e switches stream");
+        // A later refresh supplies a real body for the same selected job and stream.
+        let i = app.table.selected().unwrap();
+        app.jobs[i].state = "FAILED".into();
+        app.log.request(std::time::Duration::ZERO);
+        assert!(app.tick_demo());
+        let body = screen(&mut app, 96);
+        assert!(app.stderr && body.contains("FileNotFoundError"));
+        assert!(!body.contains("PAUSED") && !body.contains("Empty log"));
+    }
+
+    #[test]
+    fn a_real_loading_line_survives_an_error_and_stays_searchable_if_the_tail_empties() {
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        assert!(app.tick_demo());
+        key(&mut app, Enter);
+        app.preview = "Loading…".into();
+        let last_good = app.log.updated.clone();
+        fail_log_read(&mut app, "Temporary read failure");
+        let body = screen(&mut app, 96);
+        assert!(body.contains("Loading…") && body.contains("Temporary read failure"));
+        assert_eq!(app.log.updated, last_good);
+        find(&mut app, "Temporary read failure");
+        assert!(screen(&mut app, 96).contains("0/0  /Temporary read failure"));
+        key(&mut app, Esc);
+
+        // The live file is now empty, but search can still use the real frozen body.
+        app.preview.clear();
+        app.log.error.clear();
+        find(&mut app, "Loading…");
+        let body = screen(&mut app, 96);
+        assert!(body.contains("1/1  /Loading…") && body.contains("PAUSED"));
+        key(&mut app, Char('G'));
+        assert_status_without_snapshot(&mut app, "Empty log · e switches stream");
+    }
+
+    #[test]
+    fn stdout_shortcut_only_resets_the_reader_on_a_real_stream_change() {
+        let mut app = App::demo();
+        app.show_tab(Tab::Jobs);
+        for c in "/84231_107".chars() {
+            key(&mut app, Char(c));
+        }
+        key(&mut app, Enter);
+        assert!(app.stderr);
+        key(&mut app, Char('o'));
+        assert!(!app.stderr && app.tick_demo());
+        key(&mut app, Enter);
+        screen(&mut app, 96);
+        find(&mut app, "batch");
+        let paused = app.reader.as_ref().unwrap().paused.clone();
+        let updated = app.log.updated.clone();
+        let before = screen(&mut app, 96);
+        assert!(paused.is_some() && before.contains("/batch"));
+        assert!(app.log.wait().is_none());
+
+        key(&mut app, Char('o'));
+        assert!(!app.stderr);
+        assert_eq!(app.reader.as_ref().unwrap().paused, paused);
+        assert_eq!(app.log.updated, updated);
+        assert!(app.log.wait().is_none());
+        assert_eq!(screen(&mut app, 96), before);
+
+        key(&mut app, Char('e'));
+        assert!(app.stderr && app.log.wait().is_some());
+        let reader = app.reader.as_ref().unwrap();
+        assert!(reader.paused.is_none() && reader.view.find.is_none());
+        assert!(app.tick_demo());
+        assert!(screen(&mut app, 96).contains("FileNotFoundError"));
     }
 
     #[test]

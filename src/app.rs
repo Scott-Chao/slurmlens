@@ -45,8 +45,15 @@ struct Reader {
 }
 
 impl Reader {
+    fn has_snapshot(&self, latest: &str) -> bool {
+        self.paused.is_some() || !latest.is_empty()
+    }
+
     /// Move by lines or pages. Reaching the bottom resumes following the newest snapshot.
     fn scroll(&mut self, key: KeyCode, latest: &str, count: u16) {
+        if !self.has_snapshot(latest) {
+            return;
+        }
         let offset = self
             .paused
             .as_ref()
@@ -117,6 +124,7 @@ pub(super) struct App {
     queue: Refresh,
     skip_queue_paths: bool,
     stderr: bool,
+    /// Last successfully read log body. Query status belongs in the UI, not the reader.
     preview: String,
     /// Last known submission for the selected JobID, for reading continuity only.
     /// Path lookups still use the timestamp in the job snapshot.
@@ -263,11 +271,9 @@ impl App {
             self.schedule_preview();
         } else {
             self.remember_submission();
-            if changed_key && self.log.pending() {
-                // Do not attribute a response launched under the old cache key to the new one.
+            if finished || changed_key && self.log.pending() {
+                // Cancel an older tail before requesting the final read or changing its cache key.
                 self.log.cancel();
-                self.log.request(Duration::ZERO);
-            } else if finished {
                 self.log.request(Duration::ZERO);
             }
         }
@@ -302,14 +308,10 @@ impl App {
         } else if let Some(reader) = &mut self.reader {
             *reader = Reader::default();
         }
-        self.preview = match self.selected() {
-            None => String::new(),
-            Some(job) if job.state == "PENDING" => format!("Waiting · {}", job.node),
-            Some(_) => {
-                self.log.request(PREVIEW_DELAY);
-                "Loading…".into()
-            }
-        };
+        self.preview.clear();
+        if self.selected().is_some_and(|job| job.state != "PENDING") {
+            self.log.request(PREVIEW_DELAY);
+        }
     }
 
     /// Change rows within the visible list and schedule data for the newly selected job.

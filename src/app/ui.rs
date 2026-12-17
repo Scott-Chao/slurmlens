@@ -595,13 +595,36 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Line::from(detail).bold(), info);
         body = rest;
     }
-    if !app.log.error.is_empty() && app.log.error != app.preview {
-        let [warning, rest] = Layout::vertical([Length(1), Fill(1)]).areas(body);
-        frame.render_widget(Line::from(app.log.error.as_str()).fg(AMBER), warning);
-        body = rest;
-    }
+    let error = (!app.log.error.is_empty()).then(|| {
+        if !job.end.is_empty()
+            && app.log.updated.is_empty()
+            && app.log.error.to_lowercase().contains("invalid job")
+        {
+            "Log path unavailable · job no longer in the controller"
+        } else {
+            &app.log.error
+        }
+    });
     let preview = app.reader.is_none();
     let reader = app.reader.as_mut().unwrap_or(&mut app.preview_reader);
+    if !reader.has_snapshot(&app.preview) {
+        let status = if job.state == "PENDING" {
+            Line::from(format!("Waiting · {}", job.node)).fg(MUTED)
+        } else if let Some(error) = error {
+            Line::from(error).fg(AMBER)
+        } else if app.log.updated.is_empty() {
+            Line::from("Loading…").fg(MUTED)
+        } else {
+            Line::from("Empty log · e switches stream").fg(MUTED)
+        };
+        frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), body);
+        return;
+    }
+    if let Some(error) = error {
+        let [warning, rest] = Layout::vertical([Length(1), Fill(1)]).areas(body);
+        frame.render_widget(Line::from(error).fg(AMBER), warning);
+        body = rest;
+    }
     reader.draw(
         frame,
         body,
