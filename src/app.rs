@@ -89,6 +89,11 @@ struct JobsPosition {
     stderr: bool,
 }
 
+struct Inspection {
+    previous: JobsPosition,
+    terminal: Option<activity::Event>,
+}
+
 /// Owns the loaded snapshots, visible selection and refresh timers for one terminal session.
 #[derive(Default)]
 pub(super) struct App {
@@ -101,7 +106,7 @@ pub(super) struct App {
     history: Refresh,
     resources: resources::Resources,
     activity: activity::Activity,
-    inspection: Option<JobsPosition>,
+    inspection: Option<Inspection>,
     paths: crate::paths::Cache,
     table: TableState,
     /// Visible rows of the focused list, excluding borders and the column header.
@@ -146,12 +151,8 @@ impl App {
             return;
         }
         // An Activity drill-down temporarily borrows Jobs, including its filter and scroll position.
-        if next == Tab::Activity
-            && let Some(position) = self.inspection.take()
-        {
-            self.details = None;
-            self.reader = None;
-            self.restore_position(position);
+        if next == Tab::Activity {
+            self.restore_inspection();
         }
         if self.tab == Tab::Resources {
             self.resources.leave();
@@ -167,11 +168,32 @@ impl App {
         self.jobs.get(self.table.selected()?)
     }
 
-    /// Prefer live jobs by full JobID. A job can leave squeue before sacct sees
-    /// it, so retain the selected row until accounting supplies its final state.
+    /// Prefer live jobs by full JobID, except for the exact final record opened from Activity.
+    /// A job that leaves squeue may still be waiting for its final accounting record.
     fn merge(&mut self) {
-        let mut jobs = self.live.clone();
-        let mut seen: HashSet<_> = self.live.iter().map(|job| job.id.as_str()).collect();
+        let pinned = self
+            .inspection
+            .as_ref()
+            .and_then(|inspection| inspection.terminal.as_ref());
+        if let Some(event) = pinned
+            && self.ended_evidence(event).is_none()
+        {
+            // A refresh can reveal a requeue or remove the matching history.
+            // Stop inspecting before requesting anything under the reused JobID.
+            if self.tab == Tab::Jobs {
+                self.show_tab(Tab::Activity);
+            } else {
+                self.restore_inspection();
+            }
+            return;
+        }
+        let live = self
+            .live
+            .iter()
+            .filter(|job| pinned.is_none_or(|e| e.id != job.id));
+        let mut jobs: Vec<_> = live.clone().cloned().collect();
+        let live_count = jobs.len();
+        let mut seen: HashSet<_> = live.map(|job| job.id.as_str()).collect();
         jobs.extend(
             self.recent
                 .iter()
@@ -184,7 +206,7 @@ impl App {
             if old.end.is_empty() {
                 let mut waiting = old.clone();
                 waiting.state = "ACCOUNTING".into();
-                jobs.insert(self.live.len(), waiting);
+                jobs.insert(live_count, waiting);
             } else if self.reader.is_some() {
                 jobs.push(old.clone());
             }
@@ -319,19 +341,58 @@ impl App {
         self.search = Some(self.position());
     }
 
+    /// The event must still name the same accounting record, even if it is now the
+    /// only row for the ID. A competing live row is safe to replace only when it
+    /// describes the same run before its end. The controller is queried by ID.
+    fn ended_evidence(&self, event: &activity::Event) -> Option<&Job> {
+        let mut recent = self.recent.iter().filter(|job| job.id == event.id);
+        let recorded = recent.next()?;
+        if recent.next().is_some()
+            || recorded.ended != event.at
+            || recorded.submitted != event.submitted
+            || recorded.started != event.started
+            || recorded.state != event.state
+            || (event.kind == activity::Kind::Failed && recorded.exit != event.exit)
+        {
+            return None;
+        }
+        let mut live = self.live.iter().filter(|job| job.id == event.id);
+        if let Some(current) = live.next()
+            && (live.next().is_some()
+                || recorded.submitted == 0
+                || current.submitted != recorded.submitted
+                || current.started != recorded.started
+                || !(1..recorded.ended).contains(&current.queue_at))
+        {
+            return None;
+        }
+        Some(recorded)
+    }
+
     /// Temporarily clear the Jobs filter to reveal the selected event's job. Missing accounting
     /// rows can still be inspected by ID.
     fn inspect_event(&mut self, details: bool) {
-        let Some(event) = self.activity.selected() else {
+        let Some(event) = self.activity.selected().cloned() else {
             return;
         };
         let id = event.id.clone();
         let waiting = event.state == "ACCOUNTING";
-        if !waiting && !self.live.iter().chain(&self.recent).any(|j| j.id == id) {
+        let ended = matches!(
+            event.kind,
+            activity::Kind::Completed | activity::Kind::Failed | activity::Kind::Cancelled
+        );
+        if ended {
+            if self.ended_evidence(&event).is_none() {
+                return;
+            }
+        } else if !waiting && !self.live.iter().chain(&self.recent).any(|j| j.id == id) {
             return;
         }
         if self.inspection.is_none() {
-            self.inspection = Some(self.position());
+            self.inspection = Some(Inspection {
+                previous: self.position(),
+                terminal: ended.then_some(event),
+            });
         }
         self.reader = None;
         self.details = None;
@@ -351,6 +412,19 @@ impl App {
                 self.open_details();
             }
             self.show_tab(Tab::Jobs);
+        }
+    }
+
+    fn restore_inspection(&mut self) {
+        if let Some(inspection) = self.inspection.take() {
+            self.details = None;
+            self.reader = None;
+            if inspection.terminal.is_some() {
+                // The ordinary list can contain a different run of the same ID.
+                // Re-enter it without carrying the inspected log or its queries.
+                self.table.select(None);
+            }
+            self.restore_position(inspection.previous);
         }
     }
 

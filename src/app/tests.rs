@@ -542,3 +542,96 @@ fn losing_queue_timestamp_preserves_the_reading_position_not_the_cache_key() {
         assert!(app.paths.get(app.selected().unwrap()).is_none());
     }
 }
+
+fn app_with_failure_event() -> App {
+    let mut app = App::default();
+    app.activity.queue_at = 100_000;
+    app.activity.history_at = 100_000;
+    app.activity.update(&[], &[], None);
+    app.live = slurm::queue(
+        "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060|trial",
+        "",
+    )
+    .0;
+    app.activity.queue_at = 100_080;
+    app.live[0].queue_at = 100_080;
+    app.merge();
+    app.activity.history_at = 100_090;
+    app.recent = slurm::history(
+        "21|FAILED|1|n|100085|1:0|p|100050|100060|1||/work|trial",
+        "",
+    );
+    app.merge();
+    app.activity.filter = Some(crate::activity::Kind::Failed);
+    app.activity.update(&app.live, &app.recent, None);
+    assert_eq!(
+        app.activity.selected().unwrap().kind,
+        crate::activity::Kind::Failed
+    );
+    app
+}
+
+#[test]
+fn failed_event_uses_exact_accounting_evidence_until_returning_to_activity() {
+    let mut app = app_with_failure_event();
+    app.filter = "trial".into();
+    assert_eq!(app.selected().unwrap().state, "RUNNING");
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+    assert_eq!(app.tab, Tab::Jobs);
+    for _ in 0..2 {
+        let job = app.selected().unwrap();
+        assert_eq!(job.state, "FAILED");
+        assert_eq!(job.exit, "1:0");
+        assert!(app.stderr);
+        app.merge();
+    }
+
+    assert!(app.handle_key(KeyCode::Esc.into()).is_continue());
+    assert_eq!(app.tab, Tab::Activity);
+    assert_eq!(app.filter, "trial");
+    assert!(app.handle_key(KeyCode::Tab.into()).is_continue());
+    assert_eq!(app.selected().unwrap().state, "RUNNING");
+    assert!(!app.stderr);
+}
+
+#[test]
+fn failed_event_does_not_open_a_reused_or_ambiguous_job_id() {
+    for case in 0..6 {
+        let mut app = app_with_failure_event();
+        match case {
+            0 => app.live[0].submitted = 100_088,
+            1 => app.live[0].submitted = 0,
+            2 => app.live[0].started = 100_087,
+            3 => app.live[0].queue_at = app.recent[0].ended,
+            4 => app.recent.clear(),
+            5 => {
+                app.live.clear();
+                // The only candidate has the same ID and end time but not the
+                // submission whose failure was selected.
+                app.recent[0].submitted += 1;
+            }
+            _ => unreachable!(),
+        }
+        assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+        assert_eq!(app.tab, Tab::Activity, "condition {case}");
+        assert!(app.inspection.is_none());
+    }
+}
+
+#[test]
+fn conflicting_later_queue_row_ends_the_historical_inspection() {
+    let mut app = app_with_failure_event();
+    assert!(app.handle_key(KeyCode::Char('d').into()).is_continue());
+    assert_eq!(app.selected().unwrap().state, "FAILED");
+    app.details.as_mut().unwrap().data.stdout = "/older/run.out".into();
+    app.live[0].submitted = 100_088;
+    app.live[0].started = 100_089;
+    app.activity.queue_at = 100_095;
+    app.merge();
+    assert_eq!(app.tab, Tab::Activity);
+    assert!(app.details.is_none());
+    assert!(app.inspection.is_none());
+    assert_eq!(app.selected().unwrap().submitted, 100_088);
+    assert!(app.handle_key(KeyCode::Enter.into()).is_continue());
+    assert_eq!(app.tab, Tab::Activity);
+}

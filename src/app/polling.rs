@@ -251,6 +251,12 @@ impl App {
         let mut changed = false;
         let at = self.activity.queue_at.max(self.activity.history_at);
         let historical = !job.end.is_empty();
+        let exact_run = self
+            .inspection
+            .as_ref()
+            .and_then(|inspection| inspection.terminal.as_ref())
+            .filter(|event| event.id == job.id)
+            .map(|_| job);
         // Completed jobs get a single snapshot. Manual refresh still works.
         let log_interval = if historical {
             0
@@ -264,10 +270,14 @@ impl App {
                 config.refresh_interval
             };
             if let Some(result) = view.refresh.poll(interval, || {
-                connection.start(&slurm::detail_command(&job.id)?)
+                connection.start(&slurm::detail_command(&job.id, exact_run)?)
             }) {
                 if let Ok(info) = result {
                     view.data = slurm::Details::controller(&info);
+                    if exact_run.is_some() {
+                        view.data.submit.clone_from(&job.details.submit);
+                        view.data.start.clone_from(&job.details.start);
+                    }
                     self.paths.observe(job, &view.data, true, at);
                 }
                 changed = true;
@@ -278,7 +288,7 @@ impl App {
             .get(job)
             .and_then(|paths| paths.stream(self.stderr));
         if let Some(result) = self.log.poll(log_interval, || {
-            let command = slurm::log_command(&job.id, self.stderr, cached)?;
+            let command = slurm::log_command(&job.id, self.stderr, cached, exact_run)?;
             connection.start_log(&command)
         }) {
             match result {
@@ -409,6 +419,25 @@ mod tests {
         assert_eq!(app.activity.since(), at);
         assert_eq!(app.activity.counts.get(&Kind::Failed), Some(&1));
         assert_eq!(fs::read(dir.join("visits.toml")).unwrap(), state);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_partial_queue_row_is_not_pre_end_evidence() {
+        let dir = state_dir();
+        let mut app = App::default();
+        replies(&mut app, &dir, Some(Ok(FIRST_QUEUE)), Some(FIRST_HISTORY));
+        let history = format!("100100|+0800\n{FAILED}");
+        replies(&mut app, &dir, None, Some(&history));
+        let mixed = "100101\n--timed--\n1|RUNNING|6|n|a|q|cpu=2|90000|91000|one\n2|RUNNING|1\n";
+        replies(&mut app, &dir, Some(Ok(mixed)), None);
+        app.activity.set_filter(Some(Kind::Failed));
+        app.activity.rebuild(&app.live, &app.recent);
+        assert_eq!(app.activity.selected().unwrap().id, "1");
+        assert_eq!(app.activity.queue_at, 100000);
+        app.inspect_event(false);
+        assert!(app.tab == Tab::Activity);
+        assert!(app.inspection.is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

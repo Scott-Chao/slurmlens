@@ -487,7 +487,7 @@ pub fn history_rows(output: &str, prefix: &str, offset: time::UtcOffset) -> (Vec
 }
 
 /// Validate the job ID before embedding it in a remote shell command.
-pub fn detail_command(id: &str) -> io::Result<String> {
+pub fn detail_command(id: &str, exact_run: Option<&Job>) -> io::Result<String> {
     if id.is_empty()
         || !id
             .bytes()
@@ -495,13 +495,65 @@ pub fn detail_command(id: &str) -> io::Result<String> {
     {
         return Err(io::Error::other("Unsupported job ID"));
     }
-    Ok(format!("scontrol show job {id}"))
+    let Some(job) = exact_run else {
+        return Ok(format!("scontrol show job {id}"));
+    };
+    if job.id != id || job.submitted <= 0 || job.ended <= 0 || !job_state(&job.state) {
+        return Err(io::Error::other("Historical job identity unavailable"));
+    }
+
+    // Verify the same controller response that supplies details or a log path.
+    // scontrol can return a new run under the same ID between queue refreshes.
+    Ok(format!(
+        r#"record=$(SLURM_TIME_FORMAT=%s scontrol show job {id}) || exit 1
+if ! printf '%s\n' "$record" | awk '
+    $1 ~ /^JobId=/ {{ jobs++ }}
+    $1 ~ /^JobState=/ {{ states++; state = $1 }}
+    $1 ~ /^SubmitTime=/ {{ submits++; submit = $1 }}
+    $1 ~ /^StartTime=/ {{
+        starts++; start = $1
+        for (i = 2; i <= NF; i++)
+            if ($i ~ /^EndTime=/) {{ ends++; end = $i }}
+    }}
+    END {{
+        if ({started} == 0 && start ~ /^StartTime=(Unknown|None|N\/A|\(null\))$/)
+            start = "StartTime=0"
+        exit !(jobs == 1 && states == 1 && submits == 1 && starts == 1 && ends == 1 &&
+               state == "JobState={state}" && submit == "SubmitTime={submitted}" &&
+               start == "StartTime={started}" && end == "EndTime={ended}")
+    }}'
+then
+    echo 'Controller record does not match the historical run' >&2
+    exit 1
+fi
+printf '%s\n' "$record""#,
+        submitted = job.submitted,
+        started = job.started,
+        ended = job.ended,
+        state = job.state,
+    ))
 }
 
 /// Always frame the response: cache contents may change while SSH is in flight.
 /// A missing or unreadable cached file gets one controller lookup in the same SSH call.
-pub fn log_command(id: &str, stderr: bool, cached: Option<&str>) -> io::Result<String> {
-    let query = detail_command(id)?;
+pub fn log_command(
+    id: &str,
+    stderr: bool,
+    cached: Option<&str>,
+    exact_run: Option<&Job>,
+) -> io::Result<String> {
+    let query = detail_command(id, exact_run)?;
+    let lookup = if exact_run.is_some() {
+        format!("info=$({query}) || exit 1")
+    } else {
+        format!(
+            r#"if [ -n "$cached" ]; then
+    info=$({query} 2>/dev/null) || {{ echo 'Cached log missing or unreadable · controller unavailable' >&2; exit 1; }}
+else
+    info=$({query}) || exit 1
+fi"#
+        )
+    };
     let field = if stderr { "StdErr" } else { "StdOut" };
     let cached = cached.unwrap_or_default().replace('\'', "'\\''");
     Ok(format!(
@@ -510,11 +562,7 @@ if [ -f "$cached" ] && [ -r "$cached" ]; then
     printf 'cached\n'
     exec tail -c 65536 -- "$cached"
 fi
-if [ -n "$cached" ]; then
-    info=$({query} 2>/dev/null) || {{ echo 'Cached log missing or unreadable · controller unavailable' >&2; exit 1; }}
-else
-    info=$({query}) || exit 1
-fi
+{lookup}
 logfile=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*{field}=//p')
 case "$logfile" in
     ''|none|'(null)') echo '{field} path unavailable' >&2; exit 1 ;;
@@ -680,8 +728,12 @@ fn filter_jobs_and_keep_array_ids() {
 
 #[test]
 fn only_job_ids_enter_the_remote_command() {
-    assert!(log_command("8_2", true, None).unwrap().contains("StdErr="));
-    assert!(log_command("1; echo unexpected", false, None).is_err());
+    assert!(
+        log_command("8_2", true, None, None)
+            .unwrap()
+            .contains("StdErr=")
+    );
+    assert!(log_command("1; echo unexpected", false, None, None).is_err());
 }
 
 #[test]
@@ -745,6 +797,65 @@ fn queue_paths_keep_names_and_expand_only_known_fields() {
 }
 
 #[test]
+fn historical_details_and_log_fallback_require_the_same_controller_run() {
+    let job = &history("42_9|FAILED|1|n|130|1:0|p|100|110|1||/work|trial", "")[0];
+    let details = detail_command(&job.id, Some(job)).unwrap();
+    let log = log_command(&job.id, false, Some("/missing/task.log"), Some(job)).unwrap();
+    let run = |command: &str, record: &str| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "scontrol() {{ printf '%s\\n' \"$RECORD\"; }}\n\
+                 tail() {{ printf 'read %s\\n' \"$4\"; }}\n{command}"
+            ))
+            .env("RECORD", record)
+            .output()
+            .unwrap()
+    };
+
+    let matching = "JobId=123 JobName=trial
+   JobState=FAILED Reason=NonZeroExitCode
+   SubmitTime=100 EligibleTime=100
+   StartTime=110 EndTime=130 Deadline=N/A
+   StdOut=/work/original.log";
+    let out = run(&details, matching);
+    assert!(out.status.success());
+    assert_eq!(
+        Details::controller(&String::from_utf8(out.stdout).unwrap()).stdout,
+        "/work/original.log"
+    );
+    let out = run(&log, matching);
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"path=/work/original.log\nread /work/original.log\n"
+    );
+
+    for (field, replacement) in [
+        ("SubmitTime=100", "SubmitTime=131"),
+        ("StartTime=110", "StartTime=132"),
+        ("EndTime=130", "EndTime=150"),
+        ("JobState=FAILED", "JobState=RUNNING"),
+        ("StartTime=110 EndTime=130", "StartTime=110"),
+        ("JobId=123", "JobId=123\nJobId=124"),
+    ] {
+        let reused = matching
+            .replace(field, replacement)
+            .replace("/work/original.log", "/work/different-run.log");
+        for command in [&details, &log] {
+            let out = run(command, &reused);
+            assert!(!out.status.success(), "{reused}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .contains("historical run")
+            );
+        }
+    }
+}
+
+#[test]
 fn cached_log_reads_quote_paths_and_retry_missing_files_once() {
     let path = std::env::temp_dir().join(format!("lens-{}-' test.log", std::process::id()));
     fs::write(&path, "path=/not-a-header\nbody").unwrap();
@@ -754,7 +865,7 @@ fn cached_log_reads_quote_paths_and_retry_missing_files_once() {
             .arg("-c")
             .arg(format!(
                 "scontrol() {{ echo lookup >&2; printf 'StdOut=%s\\n' \"$ACTUAL\"; }}\n{}",
-                log_command("42_9", false, Some(cached)).unwrap()
+                log_command("42_9", false, Some(cached), None).unwrap()
             ))
             .env("ACTUAL", path)
             .output()

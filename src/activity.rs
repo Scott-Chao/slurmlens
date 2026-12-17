@@ -50,6 +50,9 @@ pub struct Event {
     pub kind: Kind,
     /// Remote Unix seconds used for ordering and deduplication.
     pub at: i64,
+    /// Submission and actual start of the observed run, when Slurm provided them.
+    pub submitted: i64,
+    pub started: i64,
     /// A change discovered at or before the comparison boundary after the previous snapshot.
     pub late: bool,
     pub exit: String,
@@ -383,6 +386,8 @@ impl Activity {
                         state: job.state.clone(),
                         kind,
                         at,
+                        submitted: job.submitted,
+                        started: job.started,
                         late: start.is_none() && late,
                         exit: if kind == Failed {
                             job.exit.clone()
@@ -428,6 +433,8 @@ impl Activity {
                     state: "ACCOUNTING".into(),
                     kind: Accounting,
                     at,
+                    submitted: active.submit,
+                    started: active.start,
                     late: false,
                     exit: String::new(),
                     limit: String::new(),
