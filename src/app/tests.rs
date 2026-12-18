@@ -720,3 +720,30 @@ fn ending_a_job_replaces_the_inflight_tail_without_breaking_paused_reading() {
     assert!(screen(&mut app).contains("last line"));
     assert!(app.log.wait().is_none());
 }
+
+#[test]
+fn leaving_jobs_requeues_running_reads_without_losing_snapshots() {
+    let mut app = App::default();
+    app.show_tab(Tab::Jobs);
+    app.preview = "previous".into();
+    app.open_details();
+    app.log.request(Duration::ZERO);
+    for refresh in [&mut app.log, &mut app.details.as_mut().unwrap().refresh] {
+        refresh.request(Duration::ZERO);
+        assert!(
+            refresh
+                .poll(0, || {
+                    let mut cmd = std::process::Command::new("sleep");
+                    cmd.arg("30");
+                    slurm::Query::local(cmd)
+                })
+                .is_none()
+        );
+    }
+    app.show_tab(Tab::Resources);
+    assert_eq!(app.preview, "previous");
+    app.show_tab(Tab::Jobs);
+    for refresh in [&app.log, &app.details.as_ref().unwrap().refresh] {
+        assert_eq!(refresh.wait(), Some(Duration::ZERO));
+    }
+}

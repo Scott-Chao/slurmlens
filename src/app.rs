@@ -162,6 +162,12 @@ impl App {
         if next == Tab::Activity {
             self.restore_inspection();
         }
+        if self.tab == Tab::Jobs {
+            self.log.suspend();
+            if let Some(details) = &mut self.details {
+                details.refresh.suspend();
+            }
+        }
         if self.tab == Tab::Resources {
             self.resources.leave();
         }
@@ -211,7 +217,7 @@ impl App {
         if let Some(old) = self.selected()
             && !seen.contains(old.id.as_str())
         {
-            if old.end.is_empty() {
+            if !old.has_ended() {
                 let mut waiting = old.clone();
                 waiting.state = "ACCOUNTING".into();
                 jobs.insert(live_count, waiting);
@@ -246,10 +252,10 @@ impl App {
                 .filter(|(id, _)| *id == old.id)
                 .map_or(old.submitted, |(_, at)| *at);
             (new.submitted == 0 || prior_submit == 0 || new.submitted == prior_submit)
-                && old.state != "PENDING"
-                && new.state != "PENDING"
+                && !old.is_pending()
+                && !new.is_pending()
         });
-        let finished = matched.is_some_and(|(old, new)| old.end.is_empty() && !new.end.is_empty());
+        let finished = matched.is_some_and(|(old, new)| !old.has_ended() && new.has_ended());
         let changed_key = matched.is_some_and(|(old, new)| old.submitted != new.submitted);
         if self.details.is_some()
             && matched.is_none_or(|(old, new)| old.state != new.state || changed_key)
@@ -309,7 +315,7 @@ impl App {
             *reader = Reader::default();
         }
         self.preview.clear();
-        if self.selected().is_some_and(|job| job.state != "PENDING") {
+        if self.selected().is_some_and(|job| !job.is_pending()) {
             self.log.request(PREVIEW_DELAY);
         }
     }

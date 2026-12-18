@@ -211,7 +211,7 @@ fn details_for(job: &Job) -> slurm::Details {
         return Default::default();
     }
     let mut data = job.details.clone();
-    if job.end.is_empty() {
+    if !job.has_ended() {
         let training = job.id == "84200";
         data.partition = if training { "h100" } else { "a100" }.into();
         data.tres = if training { TRAIN } else { ONE_GPU }.into();

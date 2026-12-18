@@ -17,10 +17,10 @@ impl App {
         if let Some(view) = &mut self.details {
             view.refresh.request(Duration::ZERO);
         }
-        if !self.queue.updated.is_empty() || !self.queue.error.is_empty() {
+        if self.queue.has_result() {
             self.history.request(Duration::ZERO);
         }
-        if self.selected().is_some_and(|job| job.state != "PENDING") {
+        if self.selected().is_some_and(|job| !job.is_pending()) {
             self.log.request(Duration::ZERO);
         }
     }
@@ -151,7 +151,7 @@ impl App {
                     }
                 }
             }
-            if self.history.updated.is_empty() && self.history.error.is_empty() {
+            if !self.history.has_result() {
                 self.history.request(Duration::ZERO);
             }
             changed = true;
@@ -187,8 +187,8 @@ impl App {
             changed = true;
         }
         if changed {
-            let queue_good = self.activity.queue_at > 0 && self.queue.error.is_empty();
-            let history_good = self.activity.history_at > 0 && self.history.error.is_empty();
+            let queue_good = self.activity.queue_at > 0 && !self.queue.has_error();
+            let history_good = self.activity.history_at > 0 && !self.history.has_error();
             self.paths.snapshot(
                 if queue_good { &self.live } else { &[] },
                 &self.recent,
@@ -254,7 +254,7 @@ impl App {
         };
         let mut changed = false;
         let at = self.activity.queue_at.max(self.activity.history_at);
-        let historical = !job.end.is_empty();
+        let historical = job.has_ended();
         let exact_run = self
             .inspection
             .as_ref()
@@ -482,7 +482,7 @@ mod tests {
         replies(&mut app, &dir, Some(Ok("100105\n--paths--\n\n")), None);
         assert!(app.live.is_empty());
         assert!(app.resources.usage.complete);
-        assert!(app.queue.error.is_empty());
+        assert!(!app.queue.has_error());
         assert_eq!(app.activity.queue_at, 100105);
         assert!(app.queue.wait().unwrap() <= Duration::from_secs(5));
         fs::remove_dir_all(dir).unwrap();
@@ -501,7 +501,7 @@ mod tests {
         assert!(app.activity.scope.cluster.is_empty());
         assert!(app.activity.offset.is_none());
         assert_eq!(app.activity.history_at, 0);
-        assert!(app.history.updated.is_empty());
+        assert!(!app.history.has_snapshot());
         assert!(app.activity.baseline.is_none());
         assert!(!dir.exists());
         let first = format!("fixture|cluster\n100100|+0800\n{FAILED}");
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(fs::read(dir.join("visits.toml")).unwrap(), visit);
         let nonterminal = "100250|+0800\n2|RUNNING|1|n|101000|0:0|p|90001|91001|1||/work|two\n";
         replies(&mut app, &dir, None, Some(nonterminal));
-        assert!(app.history.error.is_empty());
+        assert!(!app.history.has_error());
         assert!(app.recent.is_empty());
         assert_eq!(app.activity.history_at, 100250);
         assert!(app.history.wait().unwrap() <= Duration::from_secs(5));

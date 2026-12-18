@@ -113,16 +113,16 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         frame.render_widget(line, area);
         return;
     }
-    let status = if !app.queue.error.is_empty() {
+    let status = if app.queue.has_error() {
         format!("Queue {} · {}", app.queue.updated, app.queue.error)
-    } else if !app.history.error.is_empty() {
+    } else if app.history.has_error() {
         format!(
             "History unavailable · {} {}",
             app.history.updated, app.history.error
         )
-    } else if app.queue.updated.is_empty() {
+    } else if !app.queue.has_snapshot() {
         "Refreshing…".into()
-    } else if app.tab == Tab::Jobs && app.jobs.is_empty() && app.history.updated.is_empty() {
+    } else if app.tab == Tab::Jobs && app.jobs.is_empty() && !app.history.has_snapshot() {
         "Loading history…".into()
     } else if app.tab == Tab::Jobs && app.jobs.is_empty() {
         "No matching jobs".into()
@@ -143,7 +143,7 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
             format!("{} pending", count("PENDING")).fg(AMBER),
         ])
         .bold();
-        if app.history.updated.is_empty() {
+        if !app.history.has_snapshot() {
             stats.push_span("  history…".fg(MUTED));
         }
         let width = area.width as usize;
@@ -224,7 +224,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
                 Cell::from(job.id.as_str()),
                 job.name.as_str().into(),
                 state.into(),
-                Line::from(if job.state == "PENDING" {
+                Line::from(if job.is_pending() {
                     "—"
                 } else {
                     job.time.as_str()
@@ -317,9 +317,9 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut block = panel(frame, app.reader.is_some())
         .padding(Padding::horizontal(1))
         .title(format!(" Details · {} ", job.id).fg(BLUE).bold());
-    let status = if !refresh.error.is_empty() {
+    let status = if refresh.has_error() {
         "Unavailable"
-    } else if refresh.updated.is_empty() {
+    } else if !refresh.has_snapshot() {
         "Loading…"
     } else {
         &refresh.updated
@@ -332,7 +332,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     if body.is_empty() {
         return;
     }
-    let data = if job.end.is_empty() {
+    let data = if !job.has_ended() {
         &view.data
     } else {
         &job.details
@@ -410,14 +410,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     pair(
         field("Partition", &data.partition),
-        field(
-            if job.state == "PENDING" {
-                "Reason"
-            } else {
-                "Nodes"
-            },
-            &job.node,
-        ),
+        field(if job.is_pending() { "Reason" } else { "Nodes" }, &job.node),
     );
     pair(
         field("Submitted", &data.submit),
@@ -427,7 +420,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
         field("Time limit", &data.limit),
         field("Elapsed", &job.time),
     );
-    if !job.end.is_empty() {
+    if job.has_ended() {
         pair(field("Ended", &job.end), field("Exit code", &job.exit));
     }
     lines.push(Line::from("─".repeat(width)).fg(EDGE));
@@ -441,20 +434,20 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.paths.unavailable {
         lines.push(Line::from("Path cache unavailable · session only").fg(AMBER));
     } else if cached.is_some_and(|p| p.stream(false).is_some() || p.stream(true).is_some())
-        && !job.end.is_empty()
+        && job.has_ended()
         && view.data.stdout.is_empty()
         && view.data.stderr.is_empty()
     {
         lines.push(Line::from("Log paths from local cache").fg(MUTED));
     }
-    if !refresh.error.is_empty() {
+    if refresh.has_error() {
         let error = if refresh.error.to_lowercase().contains("invalid job") {
             "Job no longer in controller · uncached paths unavailable"
         } else {
             &refresh.error
         };
         lines.push(Line::from(error).fg(AMBER));
-        if !refresh.updated.is_empty() {
+        if refresh.has_snapshot() {
             lines.push(
                 Line::from(format!("Last controller update · {}", refresh.updated)).fg(MUTED),
             );
@@ -480,7 +473,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     let Some(job) = app.table.selected().and_then(|i| app.jobs.get(i)) else {
         return;
     };
-    let stream = if job.state == "PENDING" {
+    let stream = if job.is_pending() {
         "pending"
     } else if app.stderr {
         "stderr"
@@ -507,7 +500,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     let pause_start = right.width();
     if paused {
         right.push_span(" PAUSED ".fg(AMBER).bold());
-    } else if !app.log.updated.is_empty() && area.width >= 55 {
+    } else if app.log.has_snapshot() && area.width >= 55 {
         right.push_span(format!(" {} ", app.log.updated).fg(MUTED));
     }
     let mut block = panel(frame, app.reader.is_some()).padding(Padding::horizontal(1));
@@ -532,7 +525,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         if !enabled {
             return;
         }
-        if job.state != "PENDING" {
+        if !job.is_pending() {
             targets.add(rect, 0, mode_start, Action::Key(KeyCode::Char('e')));
         }
         targets.add(
@@ -577,9 +570,9 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
             body.height -= 1;
         }
     }
-    if !job.end.is_empty() || job.state == "ACCOUNTING" {
+    if job.has_ended() || job.state == "ACCOUNTING" {
         let [info, rest] = Layout::vertical([Length(1), Fill(1)]).areas(body);
-        let detail = if job.end.is_empty() {
+        let detail = if !job.has_ended() {
             " Waiting for accounting".into()
         } else if body.width < 72 {
             format!(
@@ -595,9 +588,9 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(Line::from(detail).bold(), info);
         body = rest;
     }
-    let error = (!app.log.error.is_empty()).then(|| {
-        if !job.end.is_empty()
-            && app.log.updated.is_empty()
+    let error = (app.log.has_error()).then(|| {
+        if job.has_ended()
+            && !app.log.has_snapshot()
             && app.log.error.to_lowercase().contains("invalid job")
         {
             "Log path unavailable · job no longer in the controller"
@@ -608,11 +601,11 @@ fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
     let preview = app.reader.is_none();
     let reader = app.reader.as_mut().unwrap_or(&mut app.preview_reader);
     if !reader.has_snapshot(&app.preview) {
-        let status = if job.state == "PENDING" {
+        let status = if job.is_pending() {
             Line::from(format!("Waiting · {}", job.node)).fg(MUTED)
         } else if let Some(error) = error {
             Line::from(error).fg(AMBER)
-        } else if app.log.updated.is_empty() {
+        } else if !app.log.has_snapshot() {
             Line::from("Loading…").fg(MUTED)
         } else {
             Line::from("Empty log · e switches stream").fg(MUTED)

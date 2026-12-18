@@ -70,9 +70,9 @@ impl Panel {
 
     fn new(title: &str, refresh: &Refresh) -> Self {
         let mut rows = Vec::new();
-        if !refresh.error.is_empty() {
+        if refresh.has_error() {
             rows.push(Line::from(refresh.error.clone()).fg(AMBER));
-        } else if refresh.updated.is_empty() {
+        } else if !refresh.has_snapshot() {
             rows.push(Line::from("Loading…").fg(MUTED));
         }
         Self {
@@ -101,7 +101,7 @@ fn personal(res: &Resources, queue: &Refresh, width: usize) -> Panel {
     if !usage.prefix.is_empty() {
         panel.title.push_str(&format!(" · {}", usage.prefix));
     }
-    if queue.updated.is_empty() {
+    if !queue.has_snapshot() {
         return panel;
     }
     let cell = (width.saturating_sub(8) / 2).max(10);
@@ -293,7 +293,7 @@ fn qos(res: &Resources, queue: &Refresh, width: usize) -> Panel {
         header.push_str(&format!("  {name:^cell$}"));
     }
     panel.rows.push(Line::from(header).fg(MUTED));
-    let known = !queue.updated.is_empty() && res.usage.complete;
+    let known = queue.has_snapshot() && res.usage.complete;
     for (name, accounts_for_name) in names {
         let mut line = Line::from(format!("{name:<name_width$}"));
         if show_account {

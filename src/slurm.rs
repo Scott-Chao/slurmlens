@@ -301,6 +301,13 @@ pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
 }
 
 impl Job {
+    pub fn has_ended(&self) -> bool {
+        self.ended > 0
+    }
+    pub fn is_pending(&self) -> bool {
+        self.state == "PENDING"
+    }
+
     /// Classify terminal states consistently for Activity failures and default log selection.
     pub fn failed(&self) -> bool {
         matches!(

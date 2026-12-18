@@ -140,7 +140,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
     if a.baseline.is_none() {
         if a.history_at > 0 {
             info.push_span("Known history · last-visit comparison pending".fg(AMBER));
-        } else if !app.queue.error.is_empty() || !app.history.error.is_empty() {
+        } else if app.queue.has_error() || app.history.has_error() {
             info.push_span("Comparison unavailable · Tab to view jobs".fg(AMBER));
         } else {
             info.push_span("Loading queue and accounting…".fg(MUTED));
@@ -311,7 +311,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
         .border_type(BorderType::Rounded)
         .border_style(if groups.focused { EDGE } else { BLUE })
         .title(title.clone().fg(BLUE).bold());
-    if width >= title.len() + 30 && !app.history.updated.is_empty() {
+    if width >= title.len() + 30 && app.history.has_snapshot() {
         panel = panel.title(
             Line::from(format!(" History {} ", app.history.updated))
                 .fg(MUTED)
@@ -321,7 +321,7 @@ pub fn draw(frame: &mut Frame, area: Rect, footer: Rect, app: &mut App) {
     if body.height < 3 {
         // The focused highlights fill very short terminals.
     } else if a.events.is_empty() {
-        let msg = if !app.queue.error.is_empty() || !app.history.error.is_empty() || a.incomplete {
+        let msg = if app.queue.has_error() || app.history.has_error() || a.incomplete {
             "Incomplete data · r to refresh"
         } else if a.baseline.is_none() {
             "Waiting for the first snapshot…"

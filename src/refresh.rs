@@ -3,7 +3,6 @@
 use crate::slurm::Query;
 use std::{
     io,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -22,6 +21,24 @@ pub struct Refresh {
 }
 
 impl Refresh {
+    pub fn has_snapshot(&self) -> bool {
+        !self.updated.is_empty()
+    }
+    pub fn has_error(&self) -> bool {
+        !self.error.is_empty()
+    }
+    pub fn has_result(&self) -> bool {
+        self.has_snapshot() || self.has_error()
+    }
+
+    /// Hidden sources are not polled. Retry interrupted reads when visible again,
+    /// including one-shot requests for completed jobs.
+    pub fn suspend(&mut self) {
+        if self.query.take().is_some() {
+            self.request(Duration::ZERO);
+        }
+    }
+
     /// Count running and immediately due work. A future periodic refresh must not hold up a
     /// manual Activity reset.
     pub fn pending(&self) -> bool {
@@ -105,13 +122,9 @@ impl Refresh {
 }
 
 fn local_time() -> String {
-    Command::new("date")
-        .arg("+%T")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_else(|| "--:--:--".into())
+    time::OffsetDateTime::now_local()
+        .map(|t| format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()))
+        .unwrap_or_else(|_| "--:--:--".into())
 }
 
 #[test]
