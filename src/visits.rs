@@ -1,13 +1,8 @@
 //! Persist minimal visit snapshots separately for each host, cluster, user and job prefix.
 
+use crate::storage;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 /// Identity of a comparison history. Different users, clusters and job prefixes must never
 /// share a baseline.
@@ -49,22 +44,11 @@ struct State {
     visits: Vec<Visit>,
 }
 
-/// Resolve the XDG state directory, falling back to the user's local state folder when the
-/// override is absent or relative.
-pub fn directory() -> Option<PathBuf> {
-    env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
-        .map(|p| p.join("slurmlens"))
-}
-
 /// Atomically replace this scope's checkpoint and return the preceding visit, if any. Reject
 /// stale writes, lock contention and unreadable state so the caller can fall back to
 /// session-only tracking.
-// Hold a separate, stable lock across read, merge and rename. Never wait on the UI thread.
 pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
-    let _lock = lock(dir, "visits")?;
+    let _lock = storage::lock(dir, "visits")?;
     let path = dir.join("visits.toml");
     let mut state = match fs::read_to_string(&path) {
         Ok(text) => {
@@ -96,54 +80,8 @@ pub fn record(dir: &Path, visit: Visit) -> io::Result<Option<Visit>> {
     }
     state.visits.push(visit);
     let text = toml::to_string(&state).map_err(io::Error::other)?;
-    write_atomic(dir, "visits", &text)?;
+    storage::write_atomic(dir, "visits", &text)?;
     Ok(old)
-}
-
-pub struct Lock(fs::File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // A concurrently spawned child can still hold the descriptor until exec.
-        let _ = self.0.unlock();
-    }
-}
-
-pub fn lock(dir: &Path, name: &str) -> io::Result<Lock> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join(format!("{name}.lock")))?;
-    lock.try_lock()?;
-    Ok(Lock(lock))
-}
-
-pub fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
-    let tmp = dir.join(format!(
-        ".{name}-{}-{}.tmp",
-        std::process::id(),
-        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let result = file
-        .write_all(text.as_bytes())
-        .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, dir.join(format!("{name}.toml"))));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
 }
 
 impl Visit {
@@ -167,7 +105,7 @@ impl Visit {
 #[test]
 fn visits_are_isolated_private_and_atomic() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "slurmlens-test-{}-{}",
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()

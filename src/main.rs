@@ -9,6 +9,7 @@ mod paths;
 mod refresh;
 mod resources;
 mod slurm;
+mod storage;
 mod theme;
 mod visits;
 

@@ -5,7 +5,7 @@ use crate::{
     config::Config,
     gpu, resources,
     slurm::{self, Connection, Query},
-    visits,
+    storage,
 };
 use std::{collections::HashSet, io, path::Path, time::Duration};
 
@@ -53,23 +53,21 @@ impl App {
     /// redraw.
     pub(crate) fn tick(&mut self, connection: &Connection, config: &Config) -> bool {
         // Poll every source even when the first one already requested a redraw.
-        let jobs = self.poll_jobs(connection, config);
+        let dir = storage::directory();
+        let jobs = self.poll_jobs(connection, config, dir.as_deref());
         let resources = self.poll_resources(connection, config);
         let preview = self.tab == Tab::Jobs && self.poll_preview(connection, config);
         if jobs || preview {
-            self.paths.sync(
-                visits::directory().as_deref(),
-                &self.activity.scope,
-                &self.recent,
-            );
+            self.paths
+                .sync(dir.as_deref(), &self.activity.scope, &self.recent);
         }
         jobs || resources || preview
     }
 
-    fn poll_jobs(&mut self, connection: &Connection, config: &Config) -> bool {
+    fn poll_jobs(&mut self, connection: &Connection, config: &Config, dir: Option<&Path>) -> bool {
         self.poll_job_sources(
             config,
-            visits::directory().as_deref(),
+            dir,
             |skip_paths| {
                 if skip_paths {
                     connection.start(&format!("skip_paths=1\n{}", slurm::QUEUE))

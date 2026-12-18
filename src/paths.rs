@@ -2,7 +2,8 @@
 //! Job name filters affect collection, not the identity of an observed job.
 use crate::{
     slurm::{Details, Job},
-    visits::{self, Scope},
+    storage,
+    visits::Scope,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
@@ -197,7 +198,7 @@ impl Cache {
     }
 
     fn merge_file(&mut self, dir: &Path, scope: &Scope, recent: &[Job]) -> io::Result<()> {
-        let _lock = visits::lock(dir, FILE)?;
+        let _lock = storage::lock(dir, FILE)?;
         let mut changed = false;
         let mut disk = match fs::read_to_string(dir.join("job_paths.toml")) {
             Ok(text) => {
@@ -253,7 +254,7 @@ impl Cache {
                     .map(|(key, paths)| Record { key, paths })
                     .collect(),
             };
-            visits::write_atomic(
+            storage::write_atomic(
                 dir,
                 FILE,
                 &toml::to_string(&state).map_err(io::Error::other)?,
@@ -342,12 +343,14 @@ mod tests {
             let mut cache = Cache::default();
             cache.snapshot(&[], &[], 300, 300);
             cache.sync(Some(&dir), &other, &[]);
+            assert!(!cache.unavailable);
             assert!(cache.get(&job).is_none());
         }
         let mut second = Cache::default();
         job.ended = DAY + 240;
         second.snapshot(&[], std::slice::from_ref(&job), DAY + 300, DAY + 300);
         second.sync(Some(&dir), &scope, std::slice::from_ref(&job));
+        assert!(!second.unavailable);
         assert_eq!(second.get(&job).unwrap().stream(true), Some("/logs/error"));
         job.submitted += 1;
         assert!(second.get(&job).is_none());
@@ -388,7 +391,7 @@ mod tests {
         for cache in [&mut a, &mut b] {
             cache.snapshot(std::slice::from_ref(&job), &[], 200, 200);
         }
-        let lock = visits::lock(&dir, FILE).unwrap();
+        let lock = storage::lock(&dir, FILE).unwrap();
         a.sync(Some(&dir), &scope, &[]);
         assert!(a.unavailable && a.get(&job).is_some());
         drop(lock);
