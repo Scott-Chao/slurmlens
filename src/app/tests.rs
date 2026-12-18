@@ -73,7 +73,7 @@ fn live_then_accounting_then_failed_history() {
     assert_eq!(app.selected().unwrap().exit, "1:0");
     app.live = slurm::jobs("4|RUNNING|1|n|test", "");
     app.merge();
-    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.visible.len(), 1);
     assert_eq!(app.selected().unwrap().state, "RUNNING");
 }
 
@@ -89,16 +89,16 @@ fn filtering_is_local_and_cancel_restores_selection() {
     for c in "RUN".chars() {
         app.edit_filter(KeyCode::Char(c));
     }
-    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.visible.len(), 1);
     app.edit_filter(KeyCode::Char('q'));
-    assert!(app.jobs.is_empty());
+    assert!(app.visible.is_empty());
     app.edit_filter(KeyCode::Esc);
     assert_eq!(app.selected().unwrap().id, "2_1");
     assert!(app.queue.wait().is_none());
     for text in ["2_1", "BeTa", "priority"] {
         app.filter = text.into();
         app.merge();
-        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(app.visible.len(), 1);
         assert_eq!(app.selected().unwrap().id, "2_1");
     }
 }
@@ -258,7 +258,7 @@ fn demo_array_filter_and_resource_usage_are_independent() {
         demo_key(&mut app, KeyCode::Char(c));
     }
     demo_key(&mut app, KeyCode::Enter);
-    assert_eq!(app.jobs.len(), 128);
+    assert_eq!(app.visible.len(), 128);
     demo_key(&mut app, KeyCode::Tab);
     let res = &app.resources;
     assert_eq!(res.usage.allocated.gpu, 12);
@@ -309,11 +309,11 @@ fn counts_cancel_clamp_and_do_not_consume_search_text() {
     for c in "99999999999j".chars() {
         demo_key(&mut app, Char(c));
     }
-    assert_eq!(app.table.selected(), Some(app.jobs.len() - 1));
+    assert_eq!(app.table.selected(), Some(app.visible.len() - 1));
     demo_key(&mut app, Char('5'));
     demo_key(&mut app, Esc);
     demo_key(&mut app, Char('k'));
-    assert_eq!(app.table.selected(), Some(app.jobs.len() - 2));
+    assert_eq!(app.table.selected(), Some(app.visible.len() - 2));
     for c in "/84231_1".chars() {
         demo_key(&mut app, Char(c));
     }
@@ -373,7 +373,7 @@ fn vim_navigation_uses_visible_rows_and_keeps_g_local_to_each_tab() {
     ctrl(&mut app, 'b');
     assert_eq!(app.table.selected(), Some(4));
     demo_key(&mut app, Char('G'));
-    assert_eq!(app.table.selected(), Some(app.jobs.len() - 1));
+    assert_eq!(app.table.selected(), Some(app.visible.len() - 1));
     demo_key(&mut app, Char('g'));
     assert_eq!(app.tab, Tab::Jobs);
     demo_key(&mut app, Char('g'));
@@ -746,4 +746,23 @@ fn leaving_jobs_requeues_running_reads_without_losing_snapshots() {
     for refresh in [&app.log, &app.details.as_ref().unwrap().refresh] {
         assert_eq!(refresh.wait(), Some(Duration::ZERO));
     }
+}
+
+#[test]
+fn filtering_after_refresh_maps_visible_rows_to_current_jobs() {
+    let mut app = App {
+        live: slurm::jobs("1|RUNNING|1|n|alpha\n2|RUNNING|1|n|beta", ""),
+        ..Default::default()
+    };
+    app.merge();
+    app.start_search();
+    app.edit_filter(KeyCode::Char('b'));
+    assert_eq!(app.selected().unwrap().id, "2");
+    app.live.reverse();
+    app.merge();
+    app.edit_filter(KeyCode::Backspace);
+    assert_eq!(app.selected().unwrap().id, "2");
+    app.edit_filter(KeyCode::Esc);
+    assert_eq!(app.selected().unwrap().id, "1");
+    assert_eq!(app.table.selected(), Some(1));
 }

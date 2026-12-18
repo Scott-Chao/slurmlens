@@ -323,7 +323,7 @@ mod tests {
         click(&mut app, 110, 32, "apply");
         assert!(app.search.is_none());
         assert!(app.handle_key(KeyCode::PageDown.into()).is_continue());
-        let id = app.jobs[app.table.offset() + 2].id.clone();
+        let id = app.jobs[app.visible[app.table.offset() + 2]].id.clone();
         click(&mut app, 110, 32, &id);
         assert_eq!(app.selected().unwrap().id, id);
     }

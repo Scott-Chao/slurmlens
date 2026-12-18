@@ -195,7 +195,7 @@ impl App {
                     reader.scroll(motion, &self.preview, rows(reader.page as u16));
                 } else {
                     let step =
-                        scroll_table(&mut self.table, self.jobs.len(), height, delta, single);
+                        scroll_table(&mut self.table, self.visible.len(), height, delta, single);
                     self.move_by(step);
                 }
             }
@@ -277,8 +277,13 @@ impl App {
                 self.reader = Some(std::mem::take(&mut self.preview_reader));
             }
             _ => {
-                let delta =
-                    table_delta(&mut self.table, self.jobs.len(), self.list_page, key, count);
+                let delta = table_delta(
+                    &mut self.table,
+                    self.visible.len(),
+                    self.list_page,
+                    key,
+                    count,
+                );
                 self.move_by(delta);
             }
         }

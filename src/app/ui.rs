@@ -74,7 +74,7 @@ pub fn draw(frame: &mut Frame, host: &str, app: &mut App) {
     } else {
         let overhead = if area.height >= 18 { 3 } else { 2 };
         (content.height / 2).min(
-            u16::try_from(app.jobs.len())
+            u16::try_from(app.visible.len())
                 .unwrap_or(u16::MAX)
                 .saturating_add(overhead),
         )
@@ -122,9 +122,9 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         )
     } else if !app.queue.has_snapshot() {
         "Refreshing…".into()
-    } else if app.tab == Tab::Jobs && app.jobs.is_empty() && !app.history.has_snapshot() {
+    } else if app.tab == Tab::Jobs && app.visible.is_empty() && !app.history.has_snapshot() {
         "Loading history…".into()
-    } else if app.tab == Tab::Jobs && app.jobs.is_empty() {
+    } else if app.tab == Tab::Jobs && app.visible.is_empty() {
         "No matching jobs".into()
     } else {
         String::new()
@@ -132,12 +132,19 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
     if !status.is_empty() {
         line.push_span(format!("  {status}").fg(AMBER));
     } else {
-        let jobs = if app.tab == Tab::Activity {
-            &app.live
+        let activity = app.tab == Tab::Activity;
+        let total = if activity {
+            app.live.len()
         } else {
-            &app.jobs
+            app.visible.len()
         };
-        let count = |state: &str| jobs.iter().filter(|j| j.state == state).count();
+        let count = |state: &str| {
+            if activity {
+                app.live.iter().filter(|j| j.state == state).count()
+            } else {
+                app.visible_jobs().filter(|j| j.state == state).count()
+            }
+        };
         let mut stats = Line::from(vec![
             format!("{} running  ", count("RUNNING")).fg(GREEN),
             format!("{} pending", count("PENDING")).fg(AMBER),
@@ -149,7 +156,7 @@ fn draw_header(frame: &mut Frame, area: Rect, host: &str, app: &App) {
         let width = area.width as usize;
         let clock = format!("   {} ", app.queue.updated);
         if line.width() + stats.width() + 2 > width {
-            stats = Line::from(format!("{} jobs", jobs.len()).fg(MUTED));
+            stats = Line::from(format!("{total} jobs").fg(MUTED));
         }
         if line.width() + stats.width() + clock.len() + 2 <= width {
             stats.push_span(clock.fg(MUTED));
@@ -175,7 +182,7 @@ fn state_color(job: &Job) -> Color {
 /// Fit columns to terminal width while retaining job identity and state.
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
     let position = app.table.selected().map_or(0, |i| i + 1);
-    let index = format!(" {position}/{} ", app.jobs.len());
+    let index = format!(" {position}/{} ", app.visible.len());
     let mut title = Line::from(
         if app.inspection.is_some() {
             " Jobs · Esc to Activity "
@@ -216,7 +223,8 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
         widths.push(Length(16));
     }
     let columns = widths.len();
-    let rows = app.jobs.iter().map(|job| {
+    let rows = app.visible.iter().map(|&i| {
+        let job = &app.jobs[i];
         let state = job.state.as_str().fg(state_color(job));
         let end = job.end.get(5..19).unwrap_or("").replace('T', " ");
         Row::new(
@@ -262,7 +270,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, area, &mut app.table);
     let [_, rows] = Layout::vertical([Length(1), Fill(1)]).areas(inner);
     app.targets
-        .rows(rows, app.table.offset(), app.jobs.len(), Action::Job);
+        .rows(rows, app.table.offset(), app.visible.len(), Action::Job);
 }
 
 fn known(value: &str) -> &str {
@@ -311,7 +319,9 @@ fn path_lines(label: &str, path: &str, width: usize) -> Vec<Line<'static>> {
 /// Combine recorded job fields with controller data and measure the scrollable area after
 /// layout.
 fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
-    let Some(job) = app.selected() else { return };
+    let Some(job) = app.selected_index().map(|i| &app.jobs[i]) else {
+        return;
+    };
     let view = app.details.as_ref().unwrap();
     let refresh = &view.refresh;
     let mut block = panel(frame, app.reader.is_some())
@@ -470,7 +480,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App) {
 /// Display the latest tail or the frozen reader snapshot. Update scrolling bounds using
 /// rendered lines.
 fn draw_preview(frame: &mut Frame, area: Rect, app: &mut App) {
-    let Some(job) = app.table.selected().and_then(|i| app.jobs.get(i)) else {
+    let Some(job) = app.selected_index().map(|i| &app.jobs[i]) else {
         return;
     };
     let stream = if job.is_pending() {

@@ -106,10 +106,11 @@ struct Inspection {
 pub(super) struct App {
     tab: Tab,
     targets: mouse::Targets,
-    // Queue and accounting snapshots are independent. Only jobs is filtered for display.
+    // Queue and accounting snapshots are independent. Visible indices refer to the merged jobs.
     live: Vec<Job>,
     recent: Vec<Job>,
     jobs: Vec<Job>,
+    visible: Vec<usize>,
     history: Refresh,
     resources: resources::Resources,
     activity: activity::Activity,
@@ -179,7 +180,11 @@ impl App {
 
     /// Resolve the current table row against the filtered job list.
     fn selected(&self) -> Option<&Job> {
-        self.jobs.get(self.table.selected()?)
+        self.selected_index().map(|i| &self.jobs[i])
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.visible.get(self.table.selected()?).copied()
     }
 
     /// Prefer live jobs by full JobID, except for the exact final record opened from Activity.
@@ -201,6 +206,11 @@ impl App {
             }
             return;
         }
+        self.replace(self.merged_jobs());
+    }
+
+    fn merged_jobs(&self) -> Vec<Job> {
+        let pinned = self.inspection.as_ref().and_then(|i| i.terminal.as_ref());
         let live = self
             .live
             .iter()
@@ -225,26 +235,48 @@ impl App {
                 jobs.push(old.clone());
             }
         }
-        let query = self.filter.trim().to_lowercase();
-        if !query.is_empty() {
-            // A state change must not replace the open view with another match.
-            let pinned = self.reader.as_ref().and(self.selected());
-            jobs.retain(|job| {
-                pinned.is_some_and(|old| old.id == job.id)
-                    || [&job.id, &job.name, &job.state, &job.node]
-                        .iter()
-                        .any(|field| field.to_lowercase().contains(&query))
-            });
-        }
-        self.replace(jobs);
+        jobs
     }
 
-    /// Reconcile selection by job ID across refreshes. Preserve a valid log snapshot and
-    /// refresh details if the selected job changes state.
+    fn visible_jobs(&self) -> impl ExactSizeIterator<Item = &Job> {
+        self.visible.iter().map(|&i| &self.jobs[i])
+    }
+
     fn replace(&mut self, jobs: Vec<Job>) {
-        let old = self.selected();
-        let index = old.and_then(|old| jobs.iter().position(|job| job.id == old.id));
-        let matched = old.zip(index.map(|i| &jobs[i]));
+        let old = self.selected().cloned();
+        self.jobs = jobs;
+        self.refilter(old.as_ref(), None);
+    }
+
+    /// Reuse the merged rows on each search edit. Resolve the final selection
+    /// before changing the log stream or scheduling requests.
+    fn refilter(&mut self, old: Option<&Job>, restore: Option<JobsPosition>) {
+        let query = self.filter.trim().to_lowercase();
+        self.visible.clear();
+        for (i, job) in self.jobs.iter().enumerate() {
+            if query.is_empty()
+                || (self.reader.is_some() && old.is_some_and(|o| o.id == job.id))
+                || [&job.id, &job.name, &job.state, &job.node]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&query))
+            {
+                self.visible.push(i);
+            }
+        }
+        self.reconcile_selection(old, restore);
+    }
+
+    fn reconcile_selection(&mut self, old: Option<&Job>, restore: Option<JobsPosition>) {
+        let restored = restore.as_ref().and_then(|pos| {
+            let id = pos.selected.as_ref()?;
+            self.visible_jobs().position(|j| &j.id == id)
+        });
+        let index = restored
+            .or_else(|| old.and_then(|old| self.visible_jobs().position(|job| job.id == old.id)));
+        let next = index.unwrap_or(0);
+        let selected = self.visible.get(next).map(|&i| &self.jobs[i]);
+        let failed = selected.is_some_and(Job::failed);
+        let matched = old.zip(selected).filter(|(a, b)| a.id == b.id);
         let keep_log = matched.is_some_and(|(old, new)| {
             let prior_submit = self
                 .log_submission
@@ -262,18 +294,25 @@ impl App {
         {
             self.open_details();
         }
-        let next = index.unwrap_or(0);
-        let failed = jobs.get(next).is_some_and(Job::failed);
+
         // A newly failed job defaults to stderr unless the user is reading a frozen log.
         let switch = finished
             && failed
             && !self.stderr
             && self.reader.is_none()
             && self.preview_reader.paused.is_none();
-        self.table.select((!jobs.is_empty()).then_some(next));
-        self.jobs = jobs;
-        if !keep_log || switch {
-            self.stderr = failed;
+        self.table
+            .select((!self.visible.is_empty()).then_some(next));
+        let stream = if let (Some(_), Some(pos)) = (restored, restore) {
+            *self.table.offset_mut() = pos.offset;
+            pos.stderr
+        } else if !keep_log || switch {
+            failed
+        } else {
+            self.stderr
+        };
+        if !keep_log || stream != self.stderr {
+            self.stderr = stream;
             self.schedule_preview();
         } else {
             self.remember_submission();
@@ -323,13 +362,15 @@ impl App {
     /// Change rows within the visible list and schedule data for the newly selected job.
     fn move_by(&mut self, delta: isize) {
         if let Some(index) = self.table.selected() {
-            let next = index.saturating_add_signed(delta).min(self.jobs.len() - 1);
+            let next = index
+                .saturating_add_signed(delta)
+                .min(self.visible.len() - 1);
             if next != index {
                 self.table.select(Some(next));
                 if self.details.is_some() {
                     self.open_details();
                 }
-                self.stderr = self.jobs[next].failed();
+                self.stderr = self.jobs[self.visible[next]].failed();
                 self.schedule_preview();
             }
         }
@@ -405,14 +446,16 @@ impl App {
         self.reader = None;
         self.details = None;
         self.filter.clear();
-        self.merge();
+        let mut jobs = self.merged_jobs();
         if waiting
-            && !self.jobs.iter().any(|job| job.id == id)
+            && !jobs.iter().any(|job| job.id == id)
             && let Some(job) = self.activity.waiting_job(&id)
         {
-            self.jobs.push(job);
+            jobs.push(job);
         }
-        if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
+        if let Some(index) = jobs.iter().position(|job| job.id == id) {
+            self.visible = (0..jobs.len()).collect();
+            self.jobs = jobs;
             self.table.select(Some(index));
             self.stderr = self.jobs[index].failed();
             self.schedule_preview();
@@ -439,21 +482,10 @@ impl App {
     /// Reapply the saved filter to current snapshots and restore the job and stream if still
     /// present.
     fn restore_position(&mut self, position: JobsPosition) {
-        self.filter = position.filter;
-        self.merge();
-        if let Some(id) = position.selected
-            && let Some(index) = self.jobs.iter().position(|job| job.id == id)
-        {
-            *self.table.offset_mut() = position.offset;
-            if self.table.selected() != Some(index) || self.stderr != position.stderr {
-                if self.details.is_some() {
-                    self.open_details();
-                }
-                self.table.select(Some(index));
-                self.stderr = position.stderr;
-                self.schedule_preview();
-            }
-        }
+        let old = self.selected().cloned();
+        self.filter.clone_from(&position.filter);
+        self.jobs = self.merged_jobs();
+        self.refilter(old.as_ref(), Some(position));
     }
 
     /// Apply search edits locally. Escape restores the previous context and Enter keeps the
@@ -476,7 +508,8 @@ impl App {
             }
             _ => return,
         }
-        self.merge();
+        let old = self.selected().cloned();
+        self.refilter(old.as_ref(), None);
     }
 
     /// Start a fresh controller lookup without discarding a paused log.

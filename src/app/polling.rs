@@ -98,6 +98,7 @@ impl App {
     ) -> bool {
         let mut changed = false;
         let mut failed = false;
+        let mut jobs_changed = false;
         let mut partial_jobs = Vec::new();
         let skip_paths = self.skip_queue_paths;
         if let Some(result) = self.queue.poll_with(
@@ -131,7 +132,7 @@ impl App {
                     self.resources.usage = snapshot.usage;
                     self.skip_queue_paths = snapshot.format != slurm::QueueFormat::Paths;
                     self.activity.queue_at = at;
-                    self.merge();
+                    jobs_changed = true;
                 }
                 Err(_) => {
                     failed = true;
@@ -147,7 +148,7 @@ impl App {
                                 .filter(|job| !observed.contains(&job.id)),
                         );
                         self.live = partial_jobs;
-                        self.merge();
+                        jobs_changed = true;
                     }
                 }
             }
@@ -180,11 +181,14 @@ impl App {
                 Ok((header, jobs)) => {
                     self.activity.commit_history_header(header);
                     self.recent = jobs;
-                    self.merge();
+                    jobs_changed = true;
                 }
                 Err(_) => failed = true,
             }
             changed = true;
+        }
+        if jobs_changed {
+            self.merge();
         }
         if changed {
             let queue_good = self.activity.queue_at > 0 && !self.queue.has_error();
@@ -249,7 +253,7 @@ impl App {
     /// Update details and the selected log independently. Keep the last successful preview
     /// visible through transient read failures.
     fn poll_preview(&mut self, connection: &Connection, config: &Config) -> bool {
-        let Some(job) = self.table.selected().and_then(|i| self.jobs.get(i)) else {
+        let Some(job) = self.selected_index().map(|i| &self.jobs[i]) else {
             return false;
         };
         let mut changed = false;
