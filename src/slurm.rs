@@ -10,29 +10,28 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Print the remote clock first. Try paths, timestamps, resource-only rows, then basic job
-/// fields for older Slurm installations. Markers tell the parser which columns survived. Keep
-/// the free-form job name last.
+/// Slurm 21.08 reports unsupported fields on stderr even when squeue exits
+/// successfully. Only a diagnostic naming a path field warrants a downgrade.
 pub const QUEUE: &str = r#"
 date +%s
 export SLURM_TIME_FORMAT=%s
+fields='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,Account:0|,QOS:0|,tres-alloc:0|,SubmitTime:0|,StartTime:0|,ArrayJobID:0|,ArrayTaskID:0|,'
 queue() {
-    squeue --me --array --noheader --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT --Format="$1"
+    data=$(squeue --me --array --noheader --states=PENDING,CONFIGURING,RUNNING,COMPLETING,SUSPENDED,STOPPED,RESIZING,STAGE_OUT --Format="${fields}${1}Name:0" 2>&1)
+    status=$?
+    first=${data%%'
+'*}
+    case "$first" in
+        'squeue: error: Invalid job format specification: StdOut'|'squeue: error: Invalid job format specification: StdErr'|'squeue: error: Invalid job format specification: WorkDir') return 1 ;;
+        'squeue: error:'*) echo "$first" >&2; exit 1 ;;
+    esac
+    if [ "$status" != 0 ]; then echo "$first" >&2; exit 1; fi
+    printf '%s\n%s\n' "$2" "$data"
 }
-base='JobID:0|,State:0|,TimeUsed:0|,ReasonList:0|,'
-timed="${base}Account:0|,QOS:0|,tres-alloc:0|,SubmitTime:0|,StartTime:0|,"
-if [ -z "$skip_paths" ] && data=$(queue "${timed}ArrayJobID:0|,ArrayTaskID:0|,StdOut:0|:|,StdErr:0|:|,WorkDir:0|:|,Name:0"); then
-    echo '--paths--'
-    printf '%s\n' "$data"
-elif data=$(queue "${timed}Name:0"); then
-    echo '--timed--'
-    printf '%s\n' "$data"
-elif data=$(queue "${base}Account:0|,QOS:0|,tres-alloc:0|,Name:0"); then
-    printf '%s\n' "$data"
-else
-    echo '--jobs-only--'
-    queue "${base}Name:0"
-fi"#;
+if [ -z "$skip_paths" ] && queue 'StdOut:0|:|,StdErr:0|:|,WorkDir:0|:|,' --paths--; then
+    exit 0
+fi
+queue '' --timed--"#;
 
 /// Prepend the remote user and cluster to accounting output until the visit scope is known.
 pub const IDENTITY: &str = r#"
@@ -166,34 +165,11 @@ fn queue_path(pattern: &str, id: &str, name: &str) -> String {
     path
 }
 
-/// The unmarked fallback contains resources but no timestamps. The final
-/// field can contain pipes, so split only at the format's fixed boundaries.
+/// Both formats carry timestamps and explicit array task identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QueueFormat {
-    Basic,
-    Resources,
     Timed,
     Paths,
-}
-
-impl QueueFormat {
-    fn split(output: &str) -> (Self, &str) {
-        match output.split_once('\n') {
-            Some(("--jobs-only--", rows)) => (Self::Basic, rows),
-            Some(("--timed--", rows)) => (Self::Timed, rows),
-            Some(("--paths--", rows)) => (Self::Paths, rows),
-            _ => (Self::Resources, output),
-        }
-    }
-
-    fn fields(self) -> usize {
-        match self {
-            Self::Basic => 5,
-            Self::Resources => 8,
-            Self::Timed => 10,
-            Self::Paths => 12,
-        }
-    }
 }
 
 pub struct QueueRows {
@@ -217,49 +193,46 @@ fn job_state(value: &str) -> bool {
 /// Decode queue rows independently. Resource usage spans accounts/jobs outside the name
 /// prefix, so a malformed row affects coverage even if the other rows do not match it.
 pub fn queue_rows(output: &str, prefix: &str) -> QueueRows {
-    let (format, rows) = QueueFormat::split(output);
+    let (marker, rows) = output.split_once('\n').unwrap_or_default();
+    let format = if marker == "--paths--" {
+        QueueFormat::Paths
+    } else {
+        QueueFormat::Timed
+    };
     let mut snapshot = QueueRows {
         jobs: Vec::new(),
         usage: crate::resources::Usage {
             prefix: prefix.into(),
-            complete: format != QueueFormat::Basic,
+            complete: true,
             ..Default::default()
         },
         format,
         malformed: 0,
     };
+    if !matches!(marker, "--paths--" | "--timed--") {
+        snapshot.malformed = 1;
+        snapshot.usage.complete = false;
+        return snapshot;
+    }
     for line in rows.lines().filter(|line| !line.trim().is_empty()) {
         let row = (|| {
-            let mut fields = line.splitn(format.fields(), '|').map(str::trim);
+            let mut fields = line.splitn(12, '|').map(str::trim);
             let id = fields.next()?;
             let state = fields.next()?;
             let time = fields.next()?;
             let node = fields.next()?;
-            let (account, qos, tres) = if format == QueueFormat::Basic {
-                ("", "", "")
-            } else {
-                (fields.next()?, fields.next()?, fields.next()?)
-            };
-            let (submitted, started) = if matches!(format, QueueFormat::Timed | QueueFormat::Paths)
-            {
-                let submit = epoch(fields.next()?);
-                let start = epoch(fields.next()?);
-                (submit, if state == "PENDING" { 0 } else { start })
-            } else {
-                (0, 0)
-            };
+            let (account, qos, tres) = (fields.next()?, fields.next()?, fields.next()?);
+            let submitted = epoch(fields.next()?);
+            let start = epoch(fields.next()?);
+            let started = if state == "PENDING" { 0 } else { start };
             // Slurm 21.08 can print the parent ID for every task under --Format.
             // Use the explicit index so the key matches sacct even for siblings.
+            let parent = fields.next()?;
+            let task = fields.next()?;
             let full_id;
-            let id = if format == QueueFormat::Paths {
-                let parent = fields.next()?;
-                let task = fields.next()?;
-                if parent.parse::<u64>().is_ok() && task.parse::<u32>().is_ok() {
-                    full_id = format!("{parent}_{task}");
-                    full_id.as_str()
-                } else {
-                    id
-                }
+            let id = if parent.parse::<u64>().is_ok() && task.parse::<u32>().is_ok() {
+                full_id = format!("{parent}_{task}");
+                full_id.as_str()
             } else {
                 id
             };
@@ -272,14 +245,16 @@ pub fn queue_rows(output: &str, prefix: &str) -> QueueRows {
                 let err = parts.next()?;
                 let dir = parts.next()?;
                 let name = parts.next()?;
-                if parts.next().is_none() {
-                    details.stdout = queue_path(out, id, name);
-                    details.stderr = queue_path(err, id, name);
-                    if dir.starts_with('/') && !dir.contains('\u{fffd}') {
-                        details.workdir = dir.into();
-                    }
+                if parts.next().is_some() {
+                    return None;
                 }
-                tail.rsplit("|:|").next()?.trim()
+                let name = name.trim();
+                details.stdout = queue_path(out, id, name);
+                details.stderr = queue_path(err, id, name);
+                if dir.starts_with('/') && !dir.contains('\u{fffd}') {
+                    details.workdir = dir.into();
+                }
+                name
             } else {
                 tail
             };
@@ -316,7 +291,13 @@ pub fn queue(output: &str, prefix: &str) -> (Vec<Job>, crate::resources::Usage, 
 
 #[cfg(test)]
 pub fn jobs(output: &str, prefix: &str) -> Vec<Job> {
-    queue(&format!("--jobs-only--\n{output}"), prefix).0
+    let mut rows = String::from("--timed--\n");
+    for line in output.lines() {
+        let fourth = line.match_indices('|').nth(3).unwrap().0;
+        let (head, name) = (&line[..fourth], &line[fourth + 1..]);
+        rows.push_str(&format!("{head}|a|q||0|0||N/A|{name}\n"));
+    }
+    queue(&rows, prefix).0
 }
 
 impl Job {
@@ -424,16 +405,13 @@ pub fn history_rows(output: &str, prefix: &str, offset: time::UtcOffset) -> (Vec
                 name: fields.next()?.into(),
                 ..Job::default()
             };
-            if !job_id(id) || !job_state(state) || job.name.is_empty() {
+            // Grouped pending arrays can have IDs like 42_[0-3%2]. Only
+            // records used as history need an individually addressable ID.
+            if job.name.is_empty() {
                 return None;
             }
-            let ended = accounting_time(&job.end, offset);
-            let missing_end = matches!(
-                job.end.as_str(),
-                "" | "0" | "Unknown" | "N/A" | "None" | "(null)"
-            );
-            if ended.is_none() && !missing_end {
-                return None;
+            if !job.name.starts_with(prefix) {
+                return Some(None);
             }
             if matches!(
                 state,
@@ -452,6 +430,17 @@ pub fn history_rows(output: &str, prefix: &str, offset: time::UtcOffset) -> (Vec
                     | "RESV_DEL_HOLD"
             ) {
                 return Some(None);
+            }
+            if !job_id(id) || !job_state(state) {
+                return None;
+            }
+            let ended = accounting_time(&job.end, offset);
+            let missing_end = matches!(
+                job.end.as_str(),
+                "" | "0" | "Unknown" | "N/A" | "None" | "(null)"
+            );
+            if ended.is_none() && !missing_end {
+                return None;
             }
             let Some(ended) = ended else {
                 // Known terminal states need a usable End. Unknown states with no End
@@ -475,7 +464,7 @@ pub fn history_rows(output: &str, prefix: &str, offset: time::UtcOffset) -> (Vec
             job.started = convert(&mut job.details.start);
             job.ended = ended;
             job.end = timestamp(ended, offset);
-            Some(job.name.starts_with(prefix).then_some(job))
+            Some(Some(job))
         })();
         match row {
             Some(job) => jobs.extend(job),
@@ -781,6 +770,8 @@ fn controller_preserves_paths_and_selects_resources_by_state() {
 #[test]
 fn queue_paths_keep_names_and_expand_only_known_fields() {
     let output = "--paths--\n123|RUNNING|1|n|a|q||100|110|123|N/A|/my logs/%x-%j.out|:|/err/%%-%j|:|/work dir|:|name|extra\n42|PENDING|0|Priority|a|q||99|123|42|9|/out/%A_%a|:|/err/%j|:|/work|:|array";
+    let mixed = queue_rows(&format!("{output}|:|extra"), "");
+    assert_eq!((mixed.jobs.len(), mixed.malformed), (1, 1));
     let (rows, _, format) = queue(output, "");
     assert!(format == QueueFormat::Paths);
     assert_eq!(rows[0].details.stdout, "/my logs/name|extra-123.out");
@@ -885,12 +876,12 @@ fn cached_log_reads_quote_paths_and_retry_missing_files_once() {
 
 #[test]
 fn queue_coverage_distinguishes_valid_empty_and_mixed_rows() {
-    for empty in ["", "\n", "--paths--\n\n", "--timed--\n", "--jobs-only--\n"] {
+    for empty in ["--paths--\n\n", "--timed--\n"] {
         let rows = queue_rows(empty, "");
         assert!(rows.jobs.is_empty());
         assert_eq!(rows.malformed, 0);
     }
-    let mixed = "7|RUNNING|0:20|n1|lab|q|cpu=2|one\n8|PENDING|0:00";
+    let mixed = "--timed--\n7|RUNNING|0:20|n1|lab|q|cpu=2|1|2|7|N/A|one\n8|PENDING|0:00";
     let rows = queue_rows(mixed, "unused-prefix");
     assert!(rows.jobs.is_empty());
     assert_eq!(rows.usage.by_qos["q"].jobs, 1);
@@ -915,4 +906,85 @@ fn accounting_keeps_finished_rows_separate_from_nonterminal_and_truncated_rows()
     let (rows, malformed) = history_rows("\n", "", time::UtcOffset::UTC);
     assert!(rows.is_empty());
     assert_eq!(malformed, 0);
+}
+
+pub fn log_response(text: &str) -> io::Result<(Option<&str>, &str)> {
+    match text.split_once('\n') {
+        Some(("cached", body)) => Ok((None, body)),
+        Some((header, body)) if header.starts_with("path=/") => Ok((Some(&header[5..]), body)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid log header",
+        )),
+    }
+}
+
+#[test]
+fn log_headers_preserve_body() {
+    assert_eq!(
+        log_response("cached\npath=/body").unwrap(),
+        (None, "path=/body")
+    );
+    assert_eq!(log_response("path=/log\n").unwrap(), (Some("/log"), ""));
+    for bad in ["cached", "unknown\ntext", "path=\n"] {
+        assert!(log_response(bad).is_err());
+    }
+}
+
+#[test]
+fn history_validates_task_ids_only_for_relevant_records() {
+    let pending = "42_[0-1%2]|PENDING|0||Unknown|0:0|p|99|Unknown|1|||train";
+    let done = "42_2|COMPLETED|1|n|101|0:0|p|99|100|1|||train";
+    let parse = |body: &str, prefix| history_rows(body, prefix, time::UtcOffset::UTC);
+    for prefix in ["", "train"] {
+        let (rows, bad) = parse(&format!("{pending}\n{done}"), prefix);
+        assert_eq!(bad, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "42_2");
+    }
+    let invalid = done.replace("42_2", "42_[0-1]");
+    assert_eq!(parse(&invalid, "other").1, 0);
+    assert_eq!(parse(&invalid, "train").1, 1);
+    assert_eq!(parse("42|PENDING", "other").1, 1);
+}
+
+#[test]
+fn only_unsupported_path_fields_enable_the_timed_queue() {
+    let run = |diagnostic: &str, status: &str| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                r#"
+squeue() {{
+    case "$*" in
+        *StdOut*) echo "squeue: error: $DIAG" >&2; return "$STATUS" ;;
+        *) echo '42|RUNNING|1|n|a|q|cpu=1|99|100|42|7|train' ;;
+    esac
+}}
+{QUEUE}"#
+            ))
+            .env("DIAG", diagnostic)
+            .env("STATUS", status)
+            .output()
+            .unwrap()
+    };
+    for field in ["StdOut", "StdErr", "WorkDir"] {
+        let output = run(&format!("Invalid job format specification: {field}"), "0");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let rows = queue_rows(text.split_once('\n').unwrap().1, "");
+        assert!(rows.format == QueueFormat::Timed);
+        assert_eq!(rows.jobs[0].id, "42_7");
+        assert_eq!(rows.jobs[0].submitted, 99);
+    }
+    for msg in [
+        "Permission denied",
+        "Connection refused",
+        "Invalid job format specification: ArrayTaskID",
+    ] {
+        let output = run(msg, "1");
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr).unwrap().contains(msg));
+    }
+    assert_eq!(queue_rows("", "").malformed, 1);
 }

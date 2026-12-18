@@ -461,7 +461,7 @@ fn resource_tabs_render_usage_capacity_and_limits() {
     app.show_tab(super::Tab::Resources);
     let res = &mut app.resources;
     res.usage = crate::slurm::queue(
-        "1|RUNNING|1|n|research|normal|cpu=16,mem=128G,gres/gpu=2|job",
+        "--timed--\n1|RUNNING|1|n|research|normal|cpu=16,mem=128G,gres/gpu=2|1|2||N/A|job",
         "",
     )
     .1;
@@ -474,8 +474,8 @@ fn resource_tabs_render_usage_capacity_and_limits() {
         "PartitionName=A State=UP AllowQos=normal
 PartitionName=B State=UP
 NodeName=n1 State=MIXED Partitions=A CfgTRES=gres/gpu=8 AllocTRES=gres/gpu=6 CPUTot=128 CPUAlloc=64 RealMemory=524288 AllocMem=131072
-NodeName=n2 State=IDLE Partitions=B CfgTRES=gres/gpu=8 CPUTot=128 CPUAlloc=0 RealMemory=524288 AllocMem=0",
-    );
+NodeName=n2 State=IDLE Partitions=B CfgTRES=gres/gpu=8 AllocTRES= CPUTot=128 CPUAlloc=0 RealMemory=524288 AllocMem=0",
+    ).unwrap();
     for (width, height) in [(100, 24), (80, 24), (48, 24), (80, 17)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -538,8 +538,9 @@ fn short_viewports_can_scroll_to_unavailable_accounting() {
     app.resources.nodes.refresh.updated = "12:00:00".into();
     app.resources.lookup.error = "Accounting unavailable".into();
     app.resources.nodes.summary = crate::gpu::summarize(
-        "PartitionName=cpu State=UP\nNodeName=n State=MIXED Partitions=cpu CPUTot=16 CPUAlloc=4",
-    );
+        "PartitionName=cpu State=UP\nNodeName=n State=MIXED Partitions=cpu CfgTRES=cpu=16 CPUTot=16 CPUAlloc=4",
+    )
+    .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
     terminal
         .draw(|f| super::ui::draw(f, "host", &mut app))

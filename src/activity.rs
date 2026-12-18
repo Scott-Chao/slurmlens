@@ -491,15 +491,17 @@ mod tests {
         ));
         let mut evening = session(100000);
         let (queued, _, _) = slurm::queue(
-            "--timed--\n1|PENDING|0|Priority|a|q|cpu=1|90000|120000|test",
+            "--timed--\n1|PENDING|0|Priority|a|q|cpu=1|90000|120000||N/A|test",
             "",
         );
         evening.update(&queued, &[], Some(&dir));
         assert!(evening.first && evening.events.is_empty());
         assert_eq!(evening.baseline.unwrap().active["1"].start, 0);
         let mut morning = session(130000);
-        let (running, _, _) =
-            slurm::queue("--timed--\n1|RUNNING|2|n|a|q|cpu=1|90000|110000|test", "");
+        let (running, _, _) = slurm::queue(
+            "--timed--\n1|RUNNING|2|n|a|q|cpu=1|90000|110000||N/A|test",
+            "",
+        );
         let recent = slurm::history(
             "2_1|FAILED|2|n|125000|1:0|gpu|111000|112000|1||/work|test
 2_2|COMPLETED|2|n|126000|0:0|gpu|111000|112000|1||/work|test
@@ -543,8 +545,10 @@ mod tests {
     #[test]
     fn disappearing_job_remains_until_late_accounting_arrives() {
         let mut a = session(100000);
-        let (running, _, _) =
-            slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|95000|96000|test", "");
+        let (running, _, _) = slurm::queue(
+            "--timed--\n4|RUNNING|1|n|a|q|cpu=1|95000|96000||N/A|test",
+            "",
+        );
         a.update(&running, &[], None);
         a.queue_at += 60;
         a.update(&[], &[], None);
@@ -581,8 +585,10 @@ mod tests {
     #[test]
     fn rolling_windows_include_seen_events_and_keep_the_visit_badge() {
         let mut a = session(200000);
-        let (live, _, _) =
-            slurm::queue("--timed--\n4|RUNNING|1|n|a|q|cpu=1|196000|199900|test", "");
+        let (live, _, _) = slurm::queue(
+            "--timed--\n4|RUNNING|1|n|a|q|cpu=1|196000|199900||N/A|test",
+            "",
+        );
         let mut history = slurm::history(
             "1|FAILED|1|n|196400|1:0|gpu|110000|111000|1||/work|test
 2|FAILED|1|n|178400|1:0|gpu|110000|111000|1||/work|test

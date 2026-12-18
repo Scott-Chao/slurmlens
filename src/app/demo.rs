@@ -36,7 +36,7 @@ NodeName=l01 State=MIXED Partitions=l40s CfgTRES=gres/gpu=8 AllocTRES=gres/gpu=1
 /// The array has 96 successful, 12 failed, 4 timed out, 8 running and 8 queued tasks.
 fn snapshots() -> (String, String) {
     let mut queue = format!(
-        "--timed--\n84200|RUNNING|02:40:00|h01|lab|training|{TRAIN}|{}|{}|train-encoder\n",
+        "--timed--\n84200|RUNNING|02:40:00|h01|lab|training|{TRAIN}|{}|{}||N/A|train-encoder\n",
         NOW - 10800,
         NOW - 9600
     );
@@ -52,7 +52,7 @@ fn snapshots() -> (String, String) {
             };
             writeln!(
                 queue,
-                "{id}|{status}|vision|normal|{ONE_GPU}|{submit}|{}|eval-retrieval",
+                "{id}|{status}|vision|normal|{ONE_GPU}|{submit}|{}|84231|{i}|eval-retrieval",
                 if i < 120 { NOW - 30 } else { 0 }
             )
             .unwrap();
@@ -115,7 +115,7 @@ impl App {
         }
         app.recent = slurm::history_at(&history, "", UtcOffset::UTC);
         app.resources.catalog = Catalog::parse(CATALOG);
-        app.resources.nodes.summary = gpu::summarize(NODES);
+        app.resources.nodes.summary = gpu::summarize(NODES).unwrap();
         for source in [
             &mut app.queue,
             &mut app.history,

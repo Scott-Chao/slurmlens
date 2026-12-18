@@ -52,25 +52,55 @@ pub fn gpus(tres: &str) -> Option<u64> {
 
 /// Include GPU partitions in the UP state. Count free capacity on idle nodes and on mixed nodes
 /// only when the partition allows sharing.
-pub fn summarize(snapshot: &str) -> Summary {
+pub fn summarize(snapshot: &str) -> Option<Summary> {
     let mut partitions = BTreeMap::new();
-    for line in snapshot.lines() {
+    for line in snapshot.lines().filter(|line| !line.trim().is_empty()) {
         let state = field(line, "State");
-        if line.starts_with("PartitionName=") && state == "UP" {
+        if state.is_empty() {
+            return None;
+        }
+        if !field(line, "PartitionName").is_empty() {
+            if state != "UP" {
+                continue;
+            }
             let exclusive = field(line, "OverSubscribe") == "EXCLUSIVE";
             partitions.insert(
                 field(line, "PartitionName"),
                 (exclusive, Capacity::default()),
             );
-        }
-        if !line.starts_with("NodeName=") {
             continue;
         }
-        let total = gpus(field(line, "CfgTRES")).unwrap_or_default();
+        if field(line, "NodeName").is_empty() {
+            return None;
+        }
+        let cfg = field(line, "CfgTRES");
+        if cfg.is_empty() {
+            return None;
+        }
+        if !cfg.contains("gres/gpu") {
+            continue;
+        }
+        let total = gpus(cfg)?;
         if total == 0 {
             continue;
         }
-        let free = total.saturating_sub(gpus(field(line, "AllocTRES")).unwrap_or_default());
+        let alloc = field(line, "AllocTRES");
+        let free = if state == "IDLE" || state == "MIXED" {
+            let allocated = if alloc.contains("gres/gpu") {
+                gpus(alloc)?
+            } else if alloc.split(',').any(|v| {
+                v.strip_prefix("cpu=")
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            }) || line.split_whitespace().any(|f| f == "AllocTRES=")
+            {
+                0
+            } else {
+                return None;
+            };
+            total.checked_sub(allocated)?
+        } else {
+            0
+        };
         for name in field(line, "Partitions").split(',') {
             if let Some((exclusive, capacity)) = partitions.get_mut(name) {
                 capacity.total += total;
@@ -80,13 +110,13 @@ pub fn summarize(snapshot: &str) -> Summary {
             }
         }
     }
-    Summary {
+    Some(Summary {
         partitions: partitions
             .into_iter()
             .filter(|(_, (_, c))| c.total > 0)
             .map(|(name, (_, c))| (name.to_owned(), c))
             .collect(),
-    }
+    })
 }
 
 #[test]
@@ -96,9 +126,27 @@ PartitionName=B State=UP
 PartitionName=C State=DOWN
 NodeName=n1 State=MIXED Partitions=A,B CfgTRES=gres/gpu=4,gres/gpu:a=4 AllocTRES=gres/gpu:a=1
 NodeName=n2 State=IDLE+DRAIN Partitions=B CfgTRES=gres/gpu:b=2
-NodeName=n3 State=IDLE Partitions=C CfgTRES=gres/gpu=8";
-    let summary = summarize(data);
+NodeName=n3 State=IDLE Partitions=C CfgTRES=gres/gpu=8 AllocTRES=";
+    let summary = summarize(data).unwrap();
     assert_eq!(summary.partitions.len(), 2);
     assert_eq!(summary.partitions["A"].free, 0);
     assert_eq!(summary.partitions["B"], Capacity { free: 3, total: 6 });
+}
+
+#[test]
+fn distinguish_empty_and_invalid_capacity() {
+    assert!(summarize("").unwrap().partitions.is_empty());
+    assert!(summarize("unexpected").is_none());
+    let base = "PartitionName=A State=UP\nNodeName=n State=MIXED Partitions=A CfgTRES=gres/gpu=4";
+    assert!(summarize(base).is_none());
+    for value in ["", "cpu=2", "gres/gpu=0"] {
+        assert_eq!(
+            summarize(&format!("{base} AllocTRES={value}"))
+                .unwrap()
+                .partitions["A"]
+                .free,
+            4
+        );
+    }
+    assert!(summarize(&format!("{base} AllocTRES=gres/gpu=x")).is_none());
 }

@@ -448,7 +448,7 @@ fn accounting_event_reuses_paths_for_the_observed_submission() {
     app.activity.queue_at = 100_000;
     app.activity.history_at = 100_000;
     app.live = slurm::queue(
-        "--timed--\n11|RUNNING|1|n|a|q|cpu=1|99000|99100|job1\n22|RUNNING|1|n|a|q|cpu=1|99010|99110|job2",
+        "--timed--\n11|RUNNING|1|n|a|q|cpu=1|99000|99100||N/A|job1\n22|RUNNING|1|n|a|q|cpu=1|99010|99110||N/A|job2",
         "",
     )
     .0;
@@ -489,7 +489,7 @@ fn accounting_event_reuses_paths_for_the_observed_submission() {
 fn losing_queue_timestamp_preserves_the_reading_position_not_the_cache_key() {
     let known = |submit| {
         slurm::queue(
-            &format!("--timed--\n22|RUNNING|1|n|a|q|cpu=1|{submit}|99110|job"),
+            &format!("--timed--\n22|RUNNING|1|n|a|q|cpu=1|{submit}|99110||N/A|job"),
             "",
         )
         .0
@@ -551,7 +551,7 @@ fn app_with_failure_event() -> App {
     app.activity.history_at = 100_000;
     app.activity.update(&[], &[], None);
     app.live = slurm::queue(
-        "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060|trial",
+        "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060||N/A|trial",
         "",
     )
     .0;
@@ -645,7 +645,7 @@ fn ending_a_job_replaces_the_inflight_tail_without_breaking_paused_reading() {
 
     let mut app = App {
         live: slurm::queue(
-            "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060|trial",
+            "--timed--\n21|RUNNING|1|n|a|q|cpu=1|100050|100060||N/A|trial",
             "",
         )
         .0,

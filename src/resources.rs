@@ -17,7 +17,7 @@ cluster=$(scontrol show config | awk '$1=="ClusterName" {print $3; exit}')
 printf '%s|%s\n' "$cluster" "$user"
 sacctmgr -nP show assoc where user="$user" cluster="$cluster" format=Account,Partition,DefaultQOS,QOS || exit 1
 printf '%s\n' '--limits--'
-sacctmgr -nP show qos format=Name,MaxTRESPU,MaxJobsPU,MaxSubmitPU || echo '--unavailable--'
+sacctmgr -nP show qos format=Name,MaxTRESPU,MaxJobsPU,MaxSubmitPU || :
 "#;
 
 /// Session cache of the remote user's associations and visible QoS limits.
@@ -52,6 +52,9 @@ impl Catalog {
     pub fn parse(text: &str) -> Option<Self> {
         let (identity, rest) = text.split_once('\n')?;
         let (cluster, user) = identity.split_once('|')?;
+        if cluster.is_empty() || user.is_empty() {
+            return None;
+        }
         let (assoc, limits) = rest.split_once("--limits--\n")?;
         let mut data = Catalog {
             cluster: cluster.into(),
@@ -249,8 +252,7 @@ fn associations_are_cached_across_refresh_and_tab_changes() {
 
 #[test]
 fn associations_survive_restricted_qos_definitions() {
-    let catalog =
-        Catalog::parse("lab|user\na|||normal,debug\n--limits--\n--unavailable--\n").unwrap();
+    let catalog = Catalog::parse("lab|user\na|||normal,debug\n--limits--\n").unwrap();
     assert_eq!(catalog.accounts[0].qos.len(), 2);
     assert!(catalog.limits.is_empty());
     assert!(Catalog::parse("lab|user\n").is_none());
@@ -259,9 +261,9 @@ fn associations_survive_restricted_qos_definitions() {
 #[test]
 fn user_limits_include_other_accounts_and_prefixes() {
     let (jobs, usage, _) = crate::slurm::queue(
-        "1|RUNNING|1|node|a|normal|cpu=8,mem=16G,gres/gpu=2,gres/gpu:a=2|test|a
-2|RUNNING|1|node|b|normal|cpu=4,mem=1024M,gres/gpu:b=1|other
-3_1|PENDING|0|Priority|a|normal|cpu=16,mem=32G,gres/gpu=4|test-pending",
+        "--timed--\n1|RUNNING|1|node|a|normal|cpu=8,mem=16G,gres/gpu=2,gres/gpu:a=2|1|2||N/A|test|a
+2|RUNNING|1|node|b|normal|cpu=4,mem=1024M,gres/gpu:b=1|1|2||N/A|other
+3_1|PENDING|0|Priority|a|normal|cpu=16,mem=32G,gres/gpu=4|1|2||N/A|test-pending",
         "test",
     );
     assert_eq!(jobs.len(), 2);

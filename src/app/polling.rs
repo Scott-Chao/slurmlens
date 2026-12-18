@@ -216,29 +216,33 @@ impl App {
     fn poll_resources(&mut self, connection: &Connection, config: &Config) -> bool {
         let mut changed = false;
         let resources = &mut self.resources;
-        if let Some(result) = resources
-            .lookup
-            .poll(0, || connection.start(resources::CATALOG))
-        {
-            if let Ok(snapshot) = result {
-                resources.catalog = resources::Catalog::parse(&snapshot);
-                if resources.catalog.is_none() {
-                    resources.lookup.error = "Unrecognized account data".into();
-                }
+        if let Some(result) = resources.lookup.poll_with(
+            0,
+            || connection.start(resources::CATALOG),
+            |text| {
+                resources::Catalog::parse(&text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Unrecognized account data")
+                })
+            },
+        ) {
+            if let Ok(catalog) = result {
+                resources.catalog = Some(catalog);
             }
             changed = true;
         }
-        if let Some(result) = resources
-            .nodes
-            .refresh
-            .poll(config.gpu_refresh_interval, || connection.start(gpu::QUERY))
-        {
-            if let Ok(snapshot) = result {
-                resources.nodes.summary = gpu::summarize(&snapshot);
+        if let Some(result) = resources.nodes.refresh.poll_with(
+            config.gpu_refresh_interval,
+            || connection.start(gpu::QUERY),
+            |text| {
+                gpu::summarize(&text)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid GPU data"))
+            },
+        ) {
+            if let Ok(summary) = result {
+                resources.nodes.summary = summary;
             }
             changed = true;
         }
-
         changed
     }
 
@@ -287,16 +291,22 @@ impl App {
             .paths
             .get(job)
             .and_then(|paths| paths.stream(self.stderr));
-        if let Some(result) = self.log.poll(log_interval, || {
-            let command = slurm::log_command(&job.id, self.stderr, cached, exact_run)?;
-            connection.start_log(&command)
-        }) {
-            if let Ok(text) = result {
-                let (header, body) = text.split_once('\n').unwrap_or(("", &text));
-                if let Some(path) = header.strip_prefix("path=") {
-                    self.paths.confirm(job, self.stderr, path, at);
+        if let Some(result) = self.log.poll_with(
+            log_interval,
+            || {
+                let command = slurm::log_command(&job.id, self.stderr, cached, exact_run)?;
+                connection.start_log(&command)
+            },
+            |text| {
+                let (path, body) = slurm::log_response(&text)?;
+                if self.preview != body {
+                    body.clone_into(&mut self.preview);
                 }
-                self.preview = body.to_owned();
+                Ok(path.map(str::to_owned))
+            },
+        ) {
+            if let Ok(Some(path)) = result {
+                self.paths.confirm(job, self.stderr, &path, at);
             }
             changed = true;
         }
@@ -311,8 +321,8 @@ mod tests {
     use std::{fs, process::Command, thread, time::Instant};
 
     const FIRST_QUEUE: &str = "100000\n--timed--\n\
-        1|RUNNING|1|n|a|q|cpu=2|90000|91000|one\n\
-        2|RUNNING|1|n|a|q|cpu=2|90001|91001|two\n";
+        1|RUNNING|1|n|a|q|cpu=2|90000|91000||N/A|one\n\
+        2|RUNNING|1|n|a|q|cpu=2|90001|91001||N/A|two\n";
     const FIRST_HISTORY: &str = "fixture|cluster\n100000|+0800\n";
     const FAILED: &str = "1|FAILED|2|n|100099|1:0|p|90000|91000|1||/work|one\n";
 
@@ -367,7 +377,7 @@ mod tests {
         replies(&mut app, &dir, Some(Ok(FIRST_QUEUE)), Some(FIRST_HISTORY));
         // A complete queue observed job 1 depart, but accounting had not
         // confirmed what happened. Job 2 is only known from that queue.
-        let queue = "100050\n--timed--\n2|RUNNING|3|n|a|q|cpu=2|90001|91001|two\n";
+        let queue = "100050\n--timed--\n2|RUNNING|3|n|a|q|cpu=2|90001|91001||N/A|two\n";
         replies(&mut app, &dir, Some(Ok(queue)), None);
         assert_eq!(app.activity.counts.get(&Kind::Accounting), Some(&1));
         let state = fs::read(dir.join("visits.toml")).unwrap();
@@ -414,7 +424,8 @@ mod tests {
         replies(&mut app, &dir, Some(Ok(FIRST_QUEUE)), Some(FIRST_HISTORY));
         let history = format!("100100|+0800\n{FAILED}");
         replies(&mut app, &dir, None, Some(&history));
-        let mixed = "100101\n--timed--\n1|RUNNING|6|n|a|q|cpu=2|90000|91000|one\n2|RUNNING|1\n";
+        let mixed =
+            "100101\n--timed--\n1|RUNNING|6|n|a|q|cpu=2|90000|91000||N/A|one\n2|RUNNING|1\n";
         replies(&mut app, &dir, Some(Ok(mixed)), None);
         app.activity.set_filter(Some(Kind::Failed));
         app.activity.rebuild(&app.live, &app.recent);
@@ -436,9 +447,9 @@ mod tests {
         app.queue.updated = "last-good-queue".into();
         let visit = fs::read(dir.join("visits.toml")).unwrap();
         let mixed = "100100\n--timed--\n\
-            1|RUNNING|6|n|a|q|cpu=2|90000|91000|one\n\
+            1|RUNNING|6|n|a|q|cpu=2|90000|91000||N/A|one\n\
             2|RUNNING|1\n\
-            3|PENDING|0|Priority|a|q|cpu=99|100099|Unknown|three\n";
+            3|PENDING|0|Priority|a|q|cpu=99|100099|Unknown||N/A|three\n";
         app.activity.reset = true;
         replies(&mut app, &dir, Some(Ok(mixed)), None);
         assert_eq!(
@@ -542,11 +553,32 @@ mod tests {
         assert_eq!(app.activity.new_failures, 0);
         assert!(!app.activity.events.iter().any(|event| event.late));
         let history = format!("100120|+0800\n{FAILED}");
-        replies(&mut app, &dir, Some(Ok("100120\n\n")), Some(&history));
+        replies(
+            &mut app,
+            &dir,
+            Some(Ok("100120\n--paths--\n")),
+            Some(&history),
+        );
         assert!(app.activity.baseline.is_some());
         assert!(!app.activity.counts.contains_key(&Kind::Failed));
         assert_eq!(app.activity.new_failures, 0);
         assert!(app.activity.events.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_array_ranges_do_not_block_initial_or_later_history() {
+        let dir = state_dir();
+        let mut app = App::default();
+        let pending = "12_[0-1%2]|PENDING|0||Unknown|0:0|p|90000|Unknown|1|||other";
+        let initial = format!("{FIRST_HISTORY}{pending}\n{FAILED}");
+        replies(&mut app, &dir, Some(Ok(FIRST_QUEUE)), Some(&initial));
+        assert_eq!(app.recent.len(), 1);
+        assert_eq!(app.activity.history_at, 100000);
+        let later = format!("100200|+0800\n{pending}");
+        replies(&mut app, &dir, None, Some(&later));
+        assert_eq!(app.activity.history_at, 100200);
+        assert!(app.recent.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }
