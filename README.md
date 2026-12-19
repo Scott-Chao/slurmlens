@@ -78,7 +78,7 @@ matching build is available, [build from source](#from-source). Run these
 commands in the download directory, substituting the release tag:
 
 ```sh
-version=v0.1.0
+version=v0.2.0
 name="slurmlens-$version-x86_64-unknown-linux-gnu"
 sha256sum -c SHA256SUMS &&
   tar -xzf "$name.tar.gz" &&
